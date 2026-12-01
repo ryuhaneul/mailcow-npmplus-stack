@@ -36,11 +36,11 @@ const emptyState = () => ({ v: 1, runId: null, day: null, status: null, startedA
   current: null, folders: [], remoteUnknown: null, indexBlocked: false, runIds: {}, unlockHistory: [] });
 
 // All instances must share this directory on the same host/volume. A leftover
-// lock, including an incomplete owner record, is never reclaimed automatically.
+// lock is reclaimable by the scheduler after the uncertainty or restart is recorded.
 // acquire(): token or null (busy); read(): {state, damaged, code?}.
 // startRun()/save()/markRemoteUnknown() return the saved state and require this
-// instance's ownership, except restart recording. Callers must preserve unknown
-// locks and check indexBlocked before every index; release checks ownership only.
+// instance's ownership, except restart recording. Recovery checks the persisted
+// marker before clearing it; release checks ownership only.
 // Disable scheduling and verify remote completion before manualUnlock().
 export function createFtsState({ dir = '/data/fts-nightly', now = Date.now, fs = nativeFs } = {}) {
   const lockDir = join(dir, 'lock');
@@ -172,11 +172,11 @@ export function createFtsState({ dir = '/data/fts-nightly', now = Date.now, fs =
         if (owned || state.remoteUnknown) return state;
         try { await fs.stat(lockDir); }
         catch (error) { if (error.code === 'ENOENT') return state; throw error; }
-        if (!state.runId) throw fail('FTS_STATE_INVALID', '시작된 실행이 없어요.');
         state.remoteUnknown = { user: state.current?.user ?? null, mailbox: state.current?.mailbox ?? null,
           at: timestamp(), reason: 'restart' };
         state.indexBlocked = true;
-        state.status = 'unknown';
+        // The process can stop after acquiring the lock but before recording a run.
+        if (state.runId) state.status = 'unknown';
         await write(state);
         return state;
       }
@@ -195,18 +195,20 @@ export function createFtsState({ dir = '/data/fts-nightly', now = Date.now, fs =
     try { await fs.stat(lockDir); return { locked: true }; }
     catch (error) { if (error.code === 'ENOENT') return { locked: false }; throw error; }
   }
-  async function manualUnlock(evidence) {
+  async function unlock(evidence, expected) {
     return serial.run('state', async () => {
       if (!evidenceValid(evidence)) throw fail('FTS_UNLOCK_EVIDENCE', '원격 작업 종료 확인과 해제 증거가 필요해요.');
       const result = await read();
       if (result.damaged && evidence.resetDamagedState !== true)
         throw fail('FTS_STATE_CORRUPT', '색인 상태 파일이 손상됐어요. 복구가 필요해요.');
+      const state = result.state ?? emptyState();
+      if (expected && (state.runId !== expected.runId || !state.indexBlocked ||
+        JSON.stringify(state.remoteUnknown) !== JSON.stringify(expected.remoteUnknown))) return null;
       let names;
       try { names = await fs.readdir(lockDir); }
       catch (error) { if (error.code === 'ENOENT') names = null; else throw error; }
       const records = (names ?? []).filter(name => /^[a-f0-9-]{36}\.json$/.test(name));
       if (names && (names.length !== records.length || records.length > 1)) throw fail('FTS_LOCK_CORRUPT', '잠금 파일을 확인해 주세요.');
-      const state = result.state ?? emptyState();
       const damagedBackup = result.damaged ? `state.json.damaged-${timestamp().replaceAll(':', '-')}` : null;
       if (damagedBackup) {
         let exists = false;
@@ -221,21 +223,41 @@ export function createFtsState({ dir = '/data/fts-nightly', now = Date.now, fs =
       const record = { by: evidence.by, at: evidence.at, reason: evidence.reason, remoteStopped: true,
         ...(evidence.remeasured !== undefined ? { remeasured: evidence.remeasured } : {}),
         ...(evidence.note !== undefined ? { note: evidence.note } : {}),
+        ...(evidence.firstIndexed !== undefined ? { firstIndexed: evidence.firstIndexed } : {}),
+        ...(evidence.lastIndexed !== undefined ? { lastIndexed: evidence.lastIndexed } : {}),
         ...(damagedBackup ? { resetDamagedState: true, damagedBackup } : {}),
         recordedAt: timestamp(), previousRunId: state.runId, previousRemoteUnknown: state.remoteUnknown,
         lockToken: records[0]?.slice(0, -5) ?? null };
+      const last = state.unlockHistory.at(-1);
+      if (expected && last?.by === 'scheduler' && last.previousRunId === state.runId &&
+        JSON.stringify(last.previousRemoteUnknown) === JSON.stringify(state.remoteUnknown)) state.unlockHistory.pop();
       state.unlockHistory.push(record);
+      if (expected) {
+        // Keep the marker until the old lock is removed so a failed release can
+        // be retried from the same state. Persist evidence before touching the lock.
+        await init();
+        await write(state);
+      }
       for (const folder of state.folders) {
-        if (folder.result !== 'running') continue;
-        folder.result = 'unknown'; folder.error = 'manual-unlock'; folder.finishedAt = timestamp();
+        if (folder.result !== 'running' && !(expected && folder.result === 'unknown' &&
+          folder.user === state.remoteUnknown?.user && folder.mailbox === state.remoteUnknown?.mailbox)) continue;
         const measured = evidence.remeasured;
         const count = value => Number.isSafeInteger(value) && value >= 0;
         const valid = measured?.user === folder.user && measured?.mailbox === folder.mailbox &&
           count(measured.messages) && count(measured.indexed) && measured.indexed <= measured.messages &&
           Number.isFinite(Date.parse(measured.at));
+        const completed = expected && valid && evidence.reason === 'complete';
+        folder.result = completed ? 'done' : expected ? 'failed' : 'unknown';
+        folder.error = completed ? null : expected
+          ? evidence.reason === 'measurement-failed' ? 'FTS_MEASURE_FAILED' : 'DOVEADM_INDEX_UNKNOWN'
+          : 'manual-unlock';
+        folder.finishedAt = timestamp();
         folder.after = valid ? { user: folder.user, mailbox: folder.mailbox, guid: folder.guid,
           messages: measured.messages, indexed: measured.indexed, unindexed: measured.messages - measured.indexed,
           shards: count(measured.shards) ? measured.shards : null, measuredAt: measured.at, status: 'ok', reason: null } : null;
+        if (expected && evidence.reason === 'measurement-failed')
+          folder.after = { user: folder.user, mailbox: folder.mailbox, guid: folder.guid, messages: null,
+            indexed: null, unindexed: null, status: 'unmeasured', reason: 'measurement-failed' };
       }
       if (state.snapshot) {
         const folders = state.folders.map(latestFtsMeasurement);
@@ -247,13 +269,17 @@ export function createFtsState({ dir = '/data/fts-nightly', now = Date.now, fs =
       state.indexBlocked = false;
       state.current = null;
       if (state.status === 'running' || state.status === 'unknown') { state.status = 'failed'; state.finishedAt = timestamp(); }
-      // Evidence must be durable before unlocking. A failure preserves the lock.
-      await init();
-      await write(state);
+      if (!expected) {
+        await init();
+        await write(state);
+      }
       if (record.lockToken) await removeLock(record.lockToken);
       else if (names) { await fs.rmdir(lockDir); await syncDir(dir); owned = null; }
+      if (expected) await write(state);
       return state;
     });
   }
-  return { acquire, release, startRun, save, read, markRemoteUnknown, manualUnlock, inspectLock };
+  return { acquire, release, startRun, save, read, markRemoteUnknown, inspectLock,
+    manualUnlock: evidence => unlock(evidence),
+    recoverRemoteUnknown: (previous, evidence) => unlock(evidence, previous) };
 }

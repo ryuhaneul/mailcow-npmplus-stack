@@ -14,6 +14,7 @@ const complete = { ...empty, enabled: true, lastRun: { day: '2026-10-21', status
 const states = {
   disabled: empty,
   complete,
+  recovered: { ...complete, lastAutoRecovery: { at: measuredAt, measurementFailed: true } },
   blocked: { ...complete, indexBlocked: true, remoteUnknown: { user: null, mailbox: null, at: measuredAt, reason: 'restart' }, lastRun: { ...complete.lastRun, status: 'unknown' } },
   damaged: { ...empty, enabled: true, damaged: true },
   incomplete: { ...complete, lastRun: { ...complete.lastRun, status: 'cutoff' }, snapshot: { ...complete.snapshot, incomplete: true } },
@@ -43,7 +44,11 @@ await test('FTS overview synthetic responses, independent errors and responsive 
     try {
       await expect(card.getByText(name === 'disabled' ? '꺼짐' : '켜짐', { exact: true })).toBeVisible();
       if (name === 'disabled' || name === 'damaged') { await expect(card.getByText('미측정', { exact: true })).toHaveCount(3); assert.doesNotMatch(await card.innerText(), /0통|0개/); }
-      if (name === 'blocked') await expect(card.getByText('종료 확인 필요 — 수동 복구', { exact: true })).toBeVisible();
+      if (name === 'blocked') await expect(card.getByRole('alert').getByText('종료 확인 필요', { exact: true })).toBeVisible();
+      if (name === 'recovered') {
+        await expect(card).toContainText('마지막 자동 복구');
+        await expect(card).toContainText('측정 실패로 잠금 해제');
+      }
       if (name === 'incomplete') {
         await expect(card).toContainText('측정 미완료');
         await expect(card).toContainText('측정하지 못한 폴더의 수와 잔량은 알 수 없습니다.');

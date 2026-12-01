@@ -90,18 +90,23 @@ for (const damaged of [false, true]) test(`FTS missing/corrupt cache stays200 da
   const response = await f.app.inject({ url: '/api/admin/fts-status', headers: f.headers });
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.json(), { enabled: false, window: { start: '03:00', end: '06:00', timeZone: 'Asia/Seoul' },
-    lastRun: null, indexBlocked: false, remoteUnknown: null, snapshot: null, folders: [], damaged });
+    lastRun: null, indexBlocked: false, remoteUnknown: null, lastAutoRecovery: null, snapshot: null, folders: [], damaged });
 });
 
 test('FTS explicit projections drop private fields at every stored nesting level and cap top20', async t => {
   const state = storedState(), privateFields = { key: 'synthetic-api-secret', path: '/synthetic/private-state-path', token: 'synthetic-lock-token', raw: 'synthetic-server-response' };
   for (const value of [state, state.remoteUnknown, state.snapshot, state.snapshot.totals, ...state.snapshot.top,
     ...state.folders, ...state.folders.map(folder => folder.before), state.folders[0].after]) Object.assign(value, privateFields);
-  state.unlockHistory = [{ ...privateFields, lockToken: 'synthetic-lock-token' }];
+  state.unlockHistory = [
+    { ...privateFields, lockToken: 'synthetic-lock-token', by: 'scheduler', reason: 'measurement-failed', at: instant, previousRunId: 'prior-run' },
+    { by: 'operator', at: instant, reason: 'synthetic manual recovery' },
+    { by: 'scheduler', at: instant, reason: 'stalled', previousRunId: state.runId },
+  ];
   state.snapshot.top = Array.from({ length: 25 }, () => ({ ...row(), ...privateFields }));
   const f = await fixture(t, { state, damaged: false });
   const response = await f.app.inject({ url: '/api/admin/fts-status', headers: f.headers });
   assert.equal(response.statusCode, 200); assert.equal(response.json().snapshot.top20.length, 20);
+  assert.deepEqual(response.json().lastAutoRecovery, { at: instant, measurementFailed: true });
   for (const secret of Object.values(privateFields)) assert.ok(!response.body.includes(secret), secret);
   assert.ok(!response.body.includes('unlockHistory'));
   assert.ok(!f.logs.join('').includes('synthetic-login-secret'));

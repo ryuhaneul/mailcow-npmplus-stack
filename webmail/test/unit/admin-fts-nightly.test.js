@@ -11,6 +11,7 @@ import { createHistoryService } from '../../server/admin/services/history.js';
 import { createResourceLock } from '../../server/admin/lock.js';
 import { AppError } from '../../server/errors.js';
 
+const minute = 60_000;
 const start = Date.parse('2026-10-20T18:00:00Z'); // 03:00 KST on October 21
 const end = Date.parse('2026-10-20T21:00:00Z');
 const row = (mailbox, unindexed = 10, extra = {}) => ({ user: 'user@example.test', mailbox,
@@ -46,7 +47,7 @@ async function fixture(t, folders = [row('INBOX')]) {
     assert.equal(saved.current.mailbox, mailbox); assert.equal(saved.status, 'running');
     await Promise.resolve(); indexed.add(mailbox); active--;
   } };
-  const deps = { state, measure, doveadm, audit, history, now, logger: { warn: value => warnings.push(value) } };
+  const deps = { state, measure, doveadm, audit, history, now, async sleep(ms) { assert.equal(ms, minute); time += ms; }, logger: { warn: value => warnings.push(value) } };
   return { dir, state, audit, history, deps, events, warnings, indexed, folders,
     setTime(value) { time = value; }, getMaximum: () => maximum,
     run: () => createFtsNightly(deps).runOnce({ deadline: end }) };
@@ -132,27 +133,262 @@ test('fts nightly: postmeasure GUID mismatch or unmeasured never reports folder 
   assert.deepEqual(result.state.folders.map(row => row.error), ['FTS_FOLDER_CHANGED', 'FTS_MEASURE_FAILED']);
 });
 
-test('fts nightly: remote unknown stops immediately, persists marker and lock, restart starts zero indexes', async t => {
-  const f = await fixture(t, [row('first', 20), row('next')]);
-  f.deps.doveadm.indexMailbox = async () => { f.events.push('unknown-index'); throw fault('DOVEADM_INDEX_UNKNOWN'); };
+test('fts nightly: unknown index waits past ten minutes while the indexed count advances', async t => {
+  const f = await fixture(t);
+  let disconnected = false;
+  f.deps.doveadm.indexMailbox = async () => { disconnected = true; throw fault('DOVEADM_INDEX_UNKNOWN'); };
+  const measuredAt = [];
+  f.deps.measure.measureFolder = async () => {
+    if (!disconnected) return row('INBOX', 20);
+    const elapsed = (f.deps.now() - start) / minute;
+    measuredAt.push(elapsed);
+    return row('INBOX', elapsed === 18 ? 0 : elapsed >= 9 ? 5 : 10);
+  };
   const result = await f.run();
-  assert.equal(result.status, 'unknown'); assert.equal(result.state.indexBlocked, true);
-  assert.equal(result.state.current.mailbox, 'first');
-  assert.deepEqual(f.events, ['all', 'measure:first', 'unknown-index']);
-  assert.equal((await f.state.read()).state.remoteUnknown.mailbox, 'first');
-  const restarted = createFtsState({ dir: join(f.dir, 'state') });
-  assert.equal(await restarted.acquire(), null);
-  assert.equal((await f.run()).status, 'busy');
+  assert.equal(result.status, 'done');
+  assert.equal(result.state.folders[0].result, 'done');
+  assert.equal(result.state.folders[0].after.unindexed, 0);
+  assert.deepEqual(measuredAt, Array.from({ length: 19 }, (_, minute) => minute));
+  assert.equal(result.state.indexBlocked, false);
+  assert.equal((await f.state.inspectLock()).locked, false);
 });
 
-test('fts nightly: markRemoteUnknown persistence failure still retains durable current and stops', async t => {
+test('fts nightly: stalled unknown index fails only that folder and is prioritized the next day', async t => {
   const f = await fixture(t, [row('first', 20), row('next')]);
-  f.deps.state = { ...f.state, markRemoteUnknown: async () => { throw new Error('private'); } };
-  f.deps.doveadm.indexMailbox = async () => { throw fault('DOVEADM_INDEX_UNKNOWN'); };
+  const index = f.deps.doveadm.indexMailbox;
+  f.deps.doveadm.indexMailbox = async (user, mailbox) => {
+    if (mailbox !== 'first') return index(user, mailbox);
+    f.events.push('index:first');
+    throw fault('DOVEADM_INDEX_UNKNOWN');
+  };
   const result = await f.run();
-  assert.equal(result.status, 'unknown'); assert.equal(result.warnings[0].stage, 'remoteUnknown');
-  assert.equal((await f.state.read()).state.indexBlocked, true);
-  assert.equal(await f.state.acquire(), null);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.state.folders[0].result, 'failed');
+  assert.equal(result.state.folders[0].error, 'FTS_INDEX_STALLED');
+  assert.equal(result.state.folders[0].finishedAt, new Date(start + 10 * minute).toISOString());
+  assert.equal(f.events.filter(event => event === 'measure:first').length, 12); // before and 11 polls
+  assert.equal(result.state.indexBlocked, false); assert.equal(result.state.remoteUnknown, null);
+  assert.equal((await f.state.inspectLock()).locked, false);
+  assert.ok(f.indexed.has('next'));
+
+  f.folders.push(row('larger', 90));
+  f.deps.doveadm.indexMailbox = index;
+  f.events.length = 0;
+  f.setTime(start + 86_400_000);
+  const nextDay = await createFtsNightly(f.deps).runOnce({ deadline: end + 86_400_000 });
+  assert.equal(nextDay.status, 'done');
+  assert.deepEqual(f.events.filter(event => event.startsWith('index:')), ['index:first', 'index:larger']);
+});
+
+for (const restart of [false, true]) test(`fts nightly: previous remote unknown auto-recovers, restart=${restart}`, async t => {
+  const f = await fixture(t, [row('INBOX', 20), row('next')]);
+  const token = await f.state.acquire();
+  const previous = await f.state.startRun('2026-10-20');
+  const current = { user: 'user@example.test', mailbox: 'INBOX', guid: 'guid-INBOX' };
+  await f.state.save({ ...previous, current, folders: [{ ...current, before: row('INBOX', 20), after: null,
+    result: restart ? 'running' : 'unknown', error: null }] }, token);
+  if (!restart) await f.state.markRemoteUnknown(current);
+  f.deps.state = createFtsState({ dir: join(f.dir, 'state'), now: f.deps.now });
+  const runner = createFtsNightly(f.deps);
+  if (restart) await runner.recoverAfterRestart();
+  const measure = f.deps.measure.measureFolder, all = f.deps.measure.measureAll;
+  let measuringRecovery = true;
+  f.deps.measure.measureAll = async () => { measuringRecovery = false; return all(); };
+  f.deps.measure.measureFolder = async (user, mailbox) => {
+    if (!measuringRecovery) return measure(user, mailbox);
+    assert.equal(mailbox, 'INBOX');
+    const elapsed = (f.deps.now() - start) / minute;
+    return row(mailbox, elapsed >= 9 ? 5 : 10);
+  };
+
+  const result = await runner.runOnce({ deadline: end });
+  assert.equal(result.status, 'done');
+  assert.equal(result.state.indexBlocked, false); assert.equal(result.state.remoteUnknown, null);
+  assert.deepEqual([...f.indexed], ['INBOX', 'next']);
+  assert.equal(result.state.folders[0].error, null);
+  assert.equal((await f.deps.state.inspectLock()).locked, false);
+  const [evidence] = result.state.unlockHistory;
+  assert.equal(evidence.by, 'scheduler'); assert.equal(evidence.reason, 'stalled');
+  assert.equal(evidence.at, new Date(start + 19 * minute).toISOString());
+  assert.equal(evidence.firstIndexed, 90); assert.equal(evidence.remeasured.indexed, 95);
+  assert.equal(evidence.previousRemoteUnknown.reason, restart ? 'restart' : undefined);
+});
+
+test('fts nightly: recovery that stalls past cutoff preserves failure and next-day priority', async t => {
+  const f = await fixture(t, [row('INBOX', 10), row('larger', 90)]);
+  await f.state.acquire();
+  const previous = await f.state.startRun('2026-10-20');
+  const current = { user: 'user@example.test', mailbox: 'INBOX', guid: 'guid-INBOX' };
+  await f.state.save({ ...previous, current, folders: [{ ...current, before: row('INBOX'), after: null,
+    result: 'unknown', error: 'DOVEADM_INDEX_UNKNOWN' }] });
+  await f.state.markRemoteUnknown(current);
+  f.setTime(end - 5 * minute);
+  const measureAll = f.deps.measure.measureAll;
+  f.deps.measure.measureAll = async ({ shouldStop }) => shouldStop()
+    ? { folders: [], incomplete: true, measuredAt: new Date(f.deps.now()).toISOString() }
+    : measureAll();
+
+  const result = await f.run();
+  assert.equal(result.status, 'cutoff');
+  assert.equal(result.state.finishedAt, new Date(end + 5 * minute).toISOString());
+  const saved = (await f.state.read()).state;
+  assert.equal(saved.indexBlocked, false);
+  assert.deepEqual(saved.folders.map(({ mailbox, result, error }) => ({ mailbox, result, error })),
+    [{ mailbox: 'INBOX', result: 'failed', error: 'FTS_INDEX_STALLED' }]);
+  assert.equal(saved.snapshot.totals.unindexed, 10);
+  assert.equal(f.indexed.size, 0);
+
+  f.setTime(start + 86_400_000);
+  const next = await createFtsNightly(f.deps).runOnce({ deadline: end + 86_400_000 });
+  assert.equal(next.status, 'done');
+  assert.deepEqual(f.events.filter(event => event.startsWith('index:')), ['index:INBOX', 'index:larger']);
+});
+
+for (const [error, snapshotOutcome] of [
+  ['FTS_INDEX_STALLED', 'empty'],
+  ['FTS_MEASURE_FAILED', 'partial'],
+  ['FTS_INDEX_STALLED', 'throws'],
+]) test(`fts nightly: ${error} survives ${snapshotOutcome} measurement and prioritizes the next run`, async t => {
+  const f = await fixture(t, [row('A', 10), row('B', 90)]);
+  await f.state.acquire();
+  const previous = await f.state.startRun('2026-10-20');
+  const current = { user: 'user@example.test', mailbox: 'A', guid: 'guid-A' };
+  await f.state.save({ ...previous, current, folders: [{ ...current, before: row('A'), after: null,
+    result: 'unknown', error: 'DOVEADM_INDEX_UNKNOWN' }] });
+  await f.state.markRemoteUnknown(current);
+  f.setTime(end - 10 * minute - 30_000);
+  const { measureAll, measureFolder } = f.deps.measure;
+  f.deps.measure.measureFolder = async (user, mailbox) => {
+    if (error === 'FTS_MEASURE_FAILED' && (await f.state.read()).state.indexBlocked) throw fault('DOVEADM_UNAVAILABLE');
+    return measureFolder(user, mailbox);
+  };
+  f.deps.measure.measureAll = async ({ shouldStop }) => {
+    assert.equal(shouldStop(), false);
+    assert.equal(f.deps.now(), end - 30_000);
+    f.setTime(end);
+    assert.equal(shouldStop(), true);
+    if (snapshotOutcome === 'throws') throw fault('DOVEADM_UNAVAILABLE');
+    return { folders: snapshotOutcome === 'partial' ? [row('B', 90)] : [], incomplete: true,
+      measuredAt: new Date(f.deps.now()).toISOString() };
+  };
+
+  const result = await f.run();
+  assert.equal(result.status, snapshotOutcome === 'throws' ? 'failed' : 'cutoff');
+  const saved = (await f.state.read()).state;
+  const failed = saved.folders.find(folder => folder.mailbox === 'A');
+  assert.equal(failed?.result, 'failed');
+  assert.equal(failed.error, error);
+  assert.equal(failed.guid, current.guid);
+  assert.equal(f.indexed.size, 0);
+
+  f.deps.measure.measureAll = measureAll;
+  f.setTime(start + 86_400_000);
+  const next = await createFtsNightly(f.deps).runOnce({ deadline: end + 86_400_000 });
+  assert.equal(next.status, 'done');
+  assert.deepEqual(f.events.filter(event => event.startsWith('index:')), ['index:A', 'index:B']);
+});
+
+test('fts nightly: previous remote unknown clears with failed measurements and only skips that folder', async t => {
+  const f = await fixture(t, [row('INBOX', 20), row('next')]);
+  await f.state.acquire();
+  const previous = await f.state.startRun('2026-10-20');
+  const current = { user: 'user@example.test', mailbox: 'INBOX', guid: 'guid-INBOX' };
+  await f.state.save({ ...previous, current, folders: [{ ...current, before: row('INBOX', 20), after: null,
+    result: 'unknown', error: null }] });
+  await f.state.markRemoteUnknown(current);
+  const measure = f.deps.measure.measureFolder;
+  let failedReads = 0;
+  f.deps.measure.measureFolder = async (user, mailbox) => {
+    if (mailbox === 'INBOX' && (await f.state.read()).state.indexBlocked) {
+      failedReads++;
+      throw fault('DOVEADM_UNAVAILABLE');
+    }
+    return measure(user, mailbox);
+  };
+
+  const result = await f.run();
+  assert.equal(failedReads, 11);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.state.indexBlocked, false); assert.equal(result.state.remoteUnknown, null);
+  assert.equal((await f.state.inspectLock()).locked, false);
+  assert.equal(result.state.folders[0].result, 'failed');
+  assert.equal(result.state.folders[0].error, 'FTS_MEASURE_FAILED');
+  assert.deepEqual([...f.indexed], ['next']);
+  const [evidence] = result.state.unlockHistory;
+  assert.equal(evidence.by, 'scheduler'); assert.equal(evidence.reason, 'measurement-failed');
+  assert.equal(evidence.at, new Date(start + 10 * minute).toISOString());
+  assert.equal(evidence.remeasured, undefined);
+});
+
+test('fts nightly: previous restart without a current folder clears immediately', async t => {
+  const f = await fixture(t);
+  await f.state.acquire();
+  await f.state.startRun('2026-10-20');
+  f.deps.state = createFtsState({ dir: join(f.dir, 'state'), now: f.deps.now });
+  const runner = createFtsNightly(f.deps);
+  await runner.recoverAfterRestart();
+  assert.equal((await f.deps.state.read()).state.remoteUnknown.mailbox, null);
+  const result = await runner.runOnce({ deadline: end });
+  assert.equal(result.status, 'done');
+  assert.equal(result.state.unlockHistory[0].reason, 'no-current-folder');
+  assert.equal(result.state.unlockHistory[0].at, new Date(start).toISOString());
+  assert.deepEqual(f.events, ['all', 'measure:INBOX', 'index:INBOX', 'measure:INBOX']);
+});
+
+test('fts nightly: restart before the first run record clears the orphan at the next window', async t => {
+  const f = await fixture(t);
+  const token = await f.state.acquire();
+  assert.equal((await f.state.read()).state, null);
+  f.setTime(start - minute);
+  f.deps.state = createFtsState({ dir: join(f.dir, 'state'), now: f.deps.now });
+  const runner = createFtsNightly(f.deps);
+  await runner.recoverAfterRestart();
+  const marked = (await f.deps.state.read()).state;
+  assert.equal(marked.runId, null);
+  assert.equal(marked.indexBlocked, true);
+  assert.equal(marked.remoteUnknown.reason, 'restart');
+  assert.equal((await f.deps.state.inspectLock()).locked, true);
+  assert.deepEqual(f.events, []);
+
+  f.setTime(start);
+  const result = await runner.runOnce({ deadline: end });
+  assert.equal(result.status, 'done');
+  assert.equal(result.state.indexBlocked, false);
+  assert.equal((await f.deps.state.inspectLock()).locked, false);
+  const [evidence] = result.state.unlockHistory;
+  assert.equal(evidence.reason, 'no-current-folder');
+  assert.equal(evidence.previousRunId, null);
+  assert.equal(evidence.lockToken, token);
+  assert.deepEqual(f.events, ['all', 'measure:INBOX', 'index:INBOX', 'measure:INBOX']);
+});
+
+test('fts nightly: interrupted unlock can be retried from the durable recovery marker', async t => {
+  const f = await fixture(t);
+  const dir = join(f.dir, 'state');
+  await f.state.acquire();
+  await f.state.startRun('2026-10-20');
+  let failRelease = true;
+  f.deps.state = createFtsState({ dir, now: f.deps.now, fs: { ...fs, async rmdir(path) {
+    if (failRelease && path === join(dir, 'lock')) {
+      failRelease = false;
+      throw new Error('synthetic release failure');
+    }
+    return fs.rmdir(path);
+  } } });
+  const runner = createFtsNightly(f.deps);
+  await runner.recoverAfterRestart();
+  assert.equal((await runner.runOnce({ deadline: end })).status, 'failed');
+  const interrupted = (await f.deps.state.read()).state;
+  assert.equal(interrupted.indexBlocked, true);
+  assert.equal(interrupted.unlockHistory[0].by, 'scheduler');
+  assert.deepEqual(f.events, []);
+
+  const retried = await runner.runOnce({ deadline: end });
+  assert.equal(retried.status, 'done');
+  assert.equal(retried.state.indexBlocked, false);
+  assert.equal(retried.state.unlockHistory.length, 1);
+  assert.equal((await f.deps.state.inspectLock()).locked, false);
+  assert.ok(f.indexed.has('INBOX'));
 });
 
 test('fts nightly: durable indexBlocked is checked immediately before every index', async t => {
@@ -343,14 +579,30 @@ test('fts nightly: shutdown while saving current blocks index at the final start
   assert.equal(result.state.current, null); assert.equal(result.state.folders[0].result, 'pending');
 });
 
-test('fts nightly: shutdown does not release remote unknown lock', async t => {
+for (const stop of ['deadline', 'shutdown']) test(`fts nightly: unknown index keeps polling after ${stop} and starts no next folder`, async t => {
   const f = await fixture(t, [row('first', 20), row('next')]); const controller = new AbortController();
-  f.deps.doveadm.indexMailbox = async () => { controller.abort(); throw fault('DOVEADM_INDEX_UNKNOWN'); };
+  f.setTime(end - 30_000);
+  let disconnected = false;
+  f.deps.doveadm.indexMailbox = async (user, mailbox) => {
+    assert.equal(mailbox, 'first');
+    if (stop === 'shutdown') controller.abort();
+    disconnected = true;
+    f.events.push('index:first');
+    throw fault('DOVEADM_INDEX_UNKNOWN');
+  };
+  const measure = f.deps.measure.measureFolder;
+  f.deps.measure.measureFolder = async (user, mailbox) => {
+    if (disconnected && f.deps.now() >= end + minute) f.indexed.add(mailbox);
+    return measure(user, mailbox);
+  };
   const result = await createFtsNightly(f.deps).runOnce({ deadline: end, signal: controller.signal });
-  assert.equal(result.status, 'unknown'); assert.equal(await f.state.acquire(), null);
-  assert.equal(result.state.indexBlocked, true); assert.equal(f.indexed.size, 0);
+  assert.equal(result.status, 'cutoff');
+  assert.equal(result.state.folders[0].result, 'done');
+  assert.equal(result.state.folders[1].result, 'pending');
+  assert.equal(result.state.indexBlocked, false);
+  assert.deepEqual(f.events, ['all', 'measure:first', 'index:first', 'measure:first', 'measure:first', 'measure:first']);
+  assert.equal((await f.state.inspectLock()).locked, false);
 });
-
 
 test('fts nightly: failed account folder list remains durable while healthy account indexes', async t => {
   const f = await fixture(t);

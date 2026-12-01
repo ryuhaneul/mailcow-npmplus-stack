@@ -9,7 +9,7 @@ const reasons = {
   'wildcard-name': '이름에 * 또는 % 가 있어 자동 색인 제외', shared: '공유 폴더 제외', virtual: '가상 폴더 제외',
   trash: '휴지통 제외', junk: '스팸 폴더 제외', nonexistent: '실체 없는 상위 폴더', 'measurement-failed': '측정 실패', 'missing-status': '폴더 상태 없음',
   'missing-stats': '색인 통계 없음', 'guid-mismatch': '폴더 식별 정보 불일치', 'invalid-count': '측정 수치 확인 필요',
-  FTS_FOLDER_CHANGED: '폴더 변경 확인 필요', FTS_MEASURE_FAILED: '색인 후 측정 실패',
+  FTS_FOLDER_CHANGED: '폴더 변경 확인 필요', FTS_MEASURE_FAILED: '색인 진행 측정 실패', FTS_INDEX_STALLED: '10분 동안 색인 수 증가 없음',
   'manual-unlock': '수동 복구 · 실행 결과 미확인',
   DOVEADM_UNAVAILABLE: '서버 연결 불가', DOVEADM_INDEX_UNKNOWN: '종료 확인 필요',
 };
@@ -55,7 +55,7 @@ export default function FtsStatus({ resource, now = Date.now() }) {
   return <section class="overview-section card fts-status" aria-labelledby="fts-title" data-fts-status>
     <div class="section-title"><h2 id="fts-title">검색 색인</h2><span class="chip plain">보기 전용</span></div>
     {resource.loading ? <Loading/> : resource.error ? <LoadError error={resource.error} retry={resource.reload} title="검색 색인 상태를 불러오지 못했습니다"/> : data && <>
-      {blocked && <div class="alert danger" role="alert"><strong>종료 확인 필요 — 수동 복구</strong><p>원격 작업 종료를 확인하기 전에는 자동 색인을 다시 시작하지 않습니다.</p>{data.remoteUnknown && <p>{data.remoteUnknown.reason === 'restart' ? '앱 재시작 뒤 남은 잠금' : `${data.remoteUnknown.user} · ${data.remoteUnknown.mailbox}`} · {at(data.remoteUnknown.at)}</p>}</div>}
+      {blocked && <div class="alert danger" role="alert"><strong>종료 확인 필요</strong><p>다음 예약 실행에서 남은 작업을 확인하고 자동 복구합니다.</p>{data.remoteUnknown && <p>{data.remoteUnknown.reason === 'restart' ? '앱 재시작 뒤 남은 잠금' : `${data.remoteUnknown.user} · ${data.remoteUnknown.mailbox}`} · {at(data.remoteUnknown.at)}</p>}</div>}
       {data.damaged && <div class="alert danger" role="alert"><strong>상태 손상</strong><p>저장된 상태를 확인할 수 없습니다. 수동 복구가 필요합니다.</p></div>}
       <div class="mini-row"><span>예약 색인</span><span class={`chip ${data.enabled ? 'ok' : 'plain'}`}>{data.enabled ? '켜짐' : '꺼짐'}</span></div>
       <div class="mini-row"><span>시간 창 (KST)</span><span>{data.window.start} ~ {data.window.end}</span></div>
@@ -63,6 +63,7 @@ export default function FtsStatus({ resource, now = Date.now() }) {
       <div class="mini-row"><span>마지막 실행 결과</span><span class={`chip ${result === '완료' ? 'ok' : result === '미실행' ? 'plain' : 'warn'}`}>{result}</span></div>
       <div class="mini-row"><span>마지막 시작</span><span>{at(data.lastRun?.startedAt)}</span></div>
       <div class="mini-row"><span>마지막 끝</span><span>{at(data.lastRun?.finishedAt)}</span></div>
+      {data.lastAutoRecovery && <div class="mini-row"><span>마지막 자동 복구</span><span>{at(data.lastAutoRecovery.at)}{data.lastAutoRecovery.measurementFailed ? ' · 측정 실패로 잠금 해제' : ''}</span></div>}
       {running && <p class="hint">현재 폴더: {running.user} · {running.mailbox}</p>}
       <div class="mini-row"><span>폴더별 마지막 측정 합계</span><span class="num">{count(remaining)}{Number.isSafeInteger(remaining) ? '통' : ''}</span></div>
       {snapshot?.incomplete && <p class="hint">측정 미완료 — 측정하지 못한 폴더의 수와 잔량은 알 수 없습니다.</p>}

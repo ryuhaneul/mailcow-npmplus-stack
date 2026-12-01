@@ -1,6 +1,9 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { latestFtsMeasurement, summarizeFtsFolders } from './fts-measure.js';
 import { AppError } from '../../errors.js';
 
+const POLL_INTERVAL = 60_000;
+const STALL_TIME = 600_000;
 const key = row => JSON.stringify([row.user, row.mailbox, row.guid]);
 const codeOf = error => error instanceof AppError && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code) ? error.code : 'INTERNAL_ERROR';
 const eligible = row => row?.status === 'ok' && Number.isSafeInteger(row.unindexed) && row.unindexed > 0;
@@ -8,11 +11,12 @@ const unfinished = row => ['pending', 'running', 'failed', 'unknown', 'unmeasure
 
 // The scheduler owns timing/lifecycle. This service owns one acquired run and
 // never cancels an in-flight remote index when the start deadline passes.
-export function createFtsNightly({ state: store, measure, doveadm, audit, history, logger, now = Date.now }) {
+export function createFtsNightly({ state: store, measure, doveadm, audit, history, logger, now = Date.now, sleep = delay }) {
   history?.register('fts.nightly', { label: '검색 색인을 정리했어요' });
   async function runOnce({ day, deadline, signal } = {}) {
     const cutoff = () => now() >= deadline || signal?.aborted === true;
     if (!Number.isFinite(deadline)) throw new AppError(422, 'FTS_DEADLINE_INVALID', '색인 종료 시각을 확인해 주세요.');
+    const runDay = day ?? new Date(now() + 9 * 3_600_000).toISOString().slice(0, 10);
     let state = null, keepLock = false, sentIndex = false;
     const warnings = [];
     const timestamp = () => new Date(now()).toISOString();
@@ -20,14 +24,69 @@ export function createFtsNightly({ state: store, measure, doveadm, audit, histor
       warnings.push({ code, stage });
       logger?.warn({ code, stage }, '검색 색인 실행 기록을 확인해 주세요.');
     }
+    let token, failedRecovery;
+    async function observeIndex({ user, mailbox, guid }, indexed = null) {
+      let firstIndexed = indexed;
+      let lastProgress = now(), lastMeasurement = lastProgress;
+      for (;;) {
+        let fresh;
+        try { fresh = await measure.measureFolder(user, mailbox); }
+        catch { fresh = { user, mailbox, guid, status: 'unmeasured', reason: 'measurement-failed',
+          messages: null, indexed: null, unindexed: null }; }
+        const at = now();
+        if (fresh.status === 'excluded' && fresh.reason === 'nonexistent')
+          return { reason: 'folder-missing', fresh };
+        if (fresh.status === 'ok') {
+          if (guid && fresh.guid !== guid) return { reason: 'folder-changed', fresh };
+          if (indexed !== null && fresh.indexed > indexed) lastProgress = at;
+          if (indexed === null) lastProgress = at;
+          firstIndexed ??= fresh.indexed;
+          indexed = fresh.indexed;
+          lastMeasurement = at;
+          if (fresh.unindexed === 0 || at - lastProgress >= STALL_TIME) {
+            return { reason: fresh.unindexed === 0 ? 'complete' : 'stalled', fresh, firstIndexed,
+              at: new Date(at).toISOString() };
+          }
+        } else if (at - lastMeasurement >= STALL_TIME) {
+          return { reason: 'measurement-failed', fresh, firstIndexed, lastIndexed: indexed };
+        }
+        await sleep(POLL_INTERVAL);
+      }
+    }
+    async function recover(previous) {
+      const marker = previous.remoteUnknown;
+      const identity = marker?.mailbox ? marker : previous.current;
+      const matches = row => identity && row?.user === identity.user && row?.mailbox === identity.mailbox;
+      const tracked = matches(previous.current) ? previous.current : previous.folders.find(matches);
+      const target = identity ? { user: identity.user, mailbox: identity.mailbox, guid: tracked?.guid ?? null } : null;
+      const observed = target ? await observeIndex(target) : { reason: 'no-current-folder' };
+      const { reason, fresh } = observed;
+      const remeasured = ['complete', 'stalled'].includes(reason) ? {
+        user: target.user, mailbox: target.mailbox, messages: fresh.messages,
+        indexed: fresh.indexed, shards: fresh.shards, at: fresh.measuredAt ?? observed.at,
+      } : undefined;
+      const recovered = await store.recoverRemoteUnknown(previous, { by: 'scheduler', at: timestamp(), reason,
+        remoteStopped: true, remeasured, firstIndexed: observed.firstIndexed, lastIndexed: observed.lastIndexed });
+      const error = reason === 'measurement-failed' ? 'FTS_MEASURE_FAILED' :
+        reason === 'stalled' ? 'FTS_INDEX_STALLED' : null;
+      if (recovered && error) {
+        failedRecovery = { ...target, guid: target.guid ?? fresh.guid, before: fresh, after: null,
+          result: 'failed', error, startedAt: null, finishedAt: timestamp() };
+      }
+    }
     try {
-      if ((await store.read()).damaged) throw new AppError(409, 'FTS_STATE_CORRUPT', '색인 상태를 확인해 주세요.');
+      const previous = await store.read();
+      if (previous.damaged) throw new AppError(409, 'FTS_STATE_CORRUPT', '색인 상태를 확인해 주세요.');
+      if (previous.state?.indexBlocked || previous.state?.remoteUnknown) {
+        if (previous.state.runIds[runDay]) throw new AppError(409, 'FTS_ALREADY_RUN', '이 날짜의 색인 실행이 이미 있어요.');
+        await recover(previous.state);
+      }
+      token = await store.acquire();
+      if (!token) return { status: 'busy', state: null, warnings: [] };
     } catch (error) {
       warn(codeOf(error), 'run');
       return { status: 'failed', state: null, warnings };
     }
-    const token = await store.acquire();
-    if (!token) return { status: 'busy', state: null, warnings: [] };
     async function save() {
       if (state.snapshot) {
         const folders = state.folders.map(latestFtsMeasurement);
@@ -52,7 +111,12 @@ export function createFtsNightly({ state: store, measure, doveadm, audit, histor
       }
     }
     async function execute(previous) {
-      const priority = new Set(), remeasured = new Set();
+      // Persist the recovery result before full measurement can stop or fail.
+      if (failedRecovery) {
+        state.folders = [failedRecovery];
+        await save();
+      }
+      const priority = new Map(), remeasured = new Set();
       for (const row of previous?.folders ?? []) {
         if (!row.mailbox || !unfinished(row) || remeasured.has(key(row))) continue;
         remeasured.add(key(row));
@@ -60,7 +124,9 @@ export function createFtsNightly({ state: store, measure, doveadm, audit, histor
         // Revalidate yesterday's identity before using it as a priority hint.
         try {
           const fresh = await measure.measureFolder(row.user, row.mailbox);
-          if (row.guid === null || fresh.guid === row.guid) priority.add(key(fresh));
+          const recovered = row.result === 'failed' && row.startedAt === null &&
+            ['FTS_INDEX_STALLED', 'FTS_MEASURE_FAILED'].includes(row.error);
+          if (row.guid === null || fresh.guid === row.guid) priority.set(key(fresh), recovered ? 2 : 1);
         } catch (error) { warn(codeOf(error), 'priorityMeasure'); }
       }
       const snapshot = await measure.measureAll({ shouldStop: cutoff });
@@ -70,15 +136,21 @@ export function createFtsNightly({ state: store, measure, doveadm, audit, histor
         if (seen.has(id)) return false;
         seen.add(id); return true;
       });
+      const recoveredFolder = row => failedRecovery && row.user === failedRecovery.user &&
+        row.mailbox === failedRecovery.mailbox && (!row.guid || !failedRecovery.guid || row.guid === failedRecovery.guid);
       state.snapshot = snapshot;
       state.deadline = new Date(deadline).toISOString();
       state.warnings = warnings;
-      state.folders = rows.map(row => ({ user: row.user, mailbox: row.mailbox, guid: row.guid,
-        before: row, after: null, result: eligible(row) ? 'pending' : row.status === 'ok' ? 'done' : row.status,
-        error: null, startedAt: null, finishedAt: null }));
+      state.folders = rows.map(row => recoveredFolder(row)
+        ? { ...failedRecovery, guid: row.guid ?? failedRecovery.guid, before: row }
+        : { user: row.user, mailbox: row.mailbox, guid: row.guid, before: row, after: null,
+          result: eligible(row) ? 'pending' : row.status === 'ok' ? 'done' : row.status,
+          error: null, startedAt: null, finishedAt: null });
+      if (failedRecovery && !rows.some(recoveredFolder)) state.folders.push(failedRecovery);
       await save();
-      const queue = rows.filter(eligible).sort((a, b) => Number(priority.has(key(b))) - Number(priority.has(key(a))) ||
-        b.unindexed - a.unindexed || key(a).localeCompare(key(b)));
+      const queue = rows.filter(row => eligible(row) && !(recoveredFolder(row) && failedRecovery.error === 'FTS_MEASURE_FAILED'))
+        .sort((a, b) => (priority.get(key(b)) ?? 0) - (priority.get(key(a)) ?? 0) ||
+          b.unindexed - a.unindexed || key(a).localeCompare(key(b)));
       for (const row of snapshot.incomplete ? [] : queue) {
         if (cutoff()) break;
         const record = state.folders.find(item => key(item) === key(row));
@@ -91,41 +163,35 @@ export function createFtsNightly({ state: store, measure, doveadm, audit, histor
             record.result = 'failed'; record.error = 'FTS_FOLDER_CHANGED';
           } else if (!eligible(before)) {
             record.result = before.status === 'ok' ? 'done' : before.status;
+            if (record.result === 'done') record.error = null;
           } else {
             if (cutoff()) break;
+            const previousResult = record.result;
             record.startedAt = timestamp(); record.result = 'running';
             state.current = { user: row.user, mailbox: row.mailbox, guid: row.guid };
             await save();
             // Save/read may themselves consume the remaining start window.
             await assertUnblocked();
             if (cutoff()) {
-              state.current = null; record.result = 'pending'; record.startedAt = null;
+              state.current = null; record.result = previousResult; record.startedAt = null;
               break;
             }
+            record.error = null;
             const previouslySent = sentIndex;
             sentIndex = true;
-            try { await doveadm.indexMailbox(row.user, row.mailbox); }
-            catch (error) {
+            try {
+              await doveadm.indexMailbox(row.user, row.mailbox);
+            } catch (error) {
               if (error.code === 'DOVEADM_UNAVAILABLE') sentIndex = previouslySent;
-              if (error.code === 'DOVEADM_INDEX_UNKNOWN') {
-                keepLock = true;
-                state.indexBlocked = true;
-                state.remoteUnknown = { user: row.user, mailbox: row.mailbox, at: timestamp() };
-                record.result = 'unknown'; record.error = 'DOVEADM_INDEX_UNKNOWN';
-                record.finishedAt = timestamp();
-                // Keep the durable current marker/lock even if this write fails.
-                try {
-                  const blocked = await store.markRemoteUnknown(row);
-                  state.indexBlocked = blocked.indexBlocked;
-                  state.remoteUnknown = blocked.remoteUnknown;
-                } catch (markError) { warn(codeOf(markError), 'remoteUnknown'); }
-                state.status = 'unknown';
-                await save();
-                return;
-              }
-              throw error;
+              if (error.code !== 'DOVEADM_INDEX_UNKNOWN') throw error;
+              const observed = await observeIndex(record, before.indexed);
+              record.after = observed.fresh;
+              if (observed.reason === 'stalled')
+                throw new AppError(409, 'FTS_INDEX_STALLED', '색인 수가 10분 동안 늘지 않았어요.');
+              if (observed.reason === 'measurement-failed')
+                throw new AppError(409, 'FTS_MEASURE_FAILED', '색인 진행을 측정하지 못했어요.');
             }
-            record.after = await measure.measureFolder(row.user, row.mailbox);
+            record.after ??= await measure.measureFolder(row.user, row.mailbox);
             record.result = record.after.status === 'excluded' && record.after.reason === 'nonexistent' ? 'excluded' :
               record.after.status === 'ok' && record.after.guid === row.guid ? 'done' : 'failed';
             if (record.result === 'failed') record.error = record.after.guid !== row.guid ? 'FTS_FOLDER_CHANGED' : 'FTS_MEASURE_FAILED';
@@ -147,7 +213,7 @@ export function createFtsNightly({ state: store, measure, doveadm, audit, histor
     try {
       const previous = await store.read();
       if (previous.damaged) throw new AppError(409, 'FTS_STATE_CORRUPT', '색인 상태를 확인해 주세요.');
-      state = await store.startRun(day ?? new Date(now() + 9 * 3_600_000).toISOString().slice(0, 10));
+      state = await store.startRun(runDay);
       await audit.run({ actor: 'scheduler', ip: '', action: 'fts.nightly', target: state.day,
         kind: 'irreversible', revertible: false, before: { runId: state.runId }, after: {} }, async () => {
         await execute(previous.state);

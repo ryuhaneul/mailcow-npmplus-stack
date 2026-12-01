@@ -49,6 +49,7 @@ test('FTS overview uses KST scheduling, honest missing values and distinct run s
     assert.equal(ftsRowStatus({ status: 'excluded', reason: 'nonexistent' }), '제외 · 실체 없는 상위 폴더');
     assert.equal(ftsRowStatus({ status: 'unmeasured', reason: 'missing-stats' }), '미측정 · 색인 통계 없음');
     assert.equal(ftsRowStatus({ result: 'failed', status: 'ok', error: 'DOVEADM_UNAVAILABLE' }), '실패 · 서버 연결 불가');
+    assert.equal(ftsRowStatus({ result: 'failed', status: 'ok', error: 'FTS_INDEX_STALLED' }), '실패 · 10분 동안 색인 수 증가 없음');
   });
   function text(node) {
     if (node == null || typeof node === 'boolean') return '';
@@ -74,7 +75,7 @@ test('FTS overview uses KST scheduling, honest missing values and distinct run s
     const allUnknown = { ...data, folders: [data.folders[1]] };
     assert.doesNotMatch(render(allUnknown), /0 통/);
   });
-  await t.test('incomplete measurement hides unknown total and restart needs manual recovery', () => {
+  await t.test('incomplete measurement hides unknown total and restart shows pending automatic recovery', () => {
     const data = { ...base, lastRun: { status: 'cutoff' }, folders: [], snapshot: {
       incomplete: true, measuredAt: '2026-10-21T18:00:00Z', totals: { unindexed: 0, unmeasured: 0, excluded: 0 }, top20: [],
     } };
@@ -83,7 +84,10 @@ test('FTS overview uses KST scheduling, honest missing values and distinct run s
     assert.match(output, /측정하지 못한 폴더의 수와 잔량은 알 수 없습니다/);
     assert.doesNotMatch(output, /0 통|전체 대상/);
     const blocked = render({ ...data, indexBlocked: true, remoteUnknown: { user: null, mailbox: null, reason: 'restart', at: data.snapshot.measuredAt } });
-    assert.match(blocked, /종료 확인 필요 — 수동 복구/); assert.match(blocked, /앱 재시작 뒤 남은 잠금/);
+    assert.match(blocked, /종료 확인 필요/); assert.match(blocked, /앱 재시작 뒤 남은 잠금/);
+    assert.match(blocked, /다음 예약 실행에서 남은 작업을 확인하고 자동 복구합니다/);
+    const recovered = render({ ...data, lastAutoRecovery: { at: data.snapshot.measuredAt, measurementFailed: true } });
+    assert.match(recovered, /마지막 자동 복구/); assert.match(recovered, /측정 실패로 잠금 해제/);
   });
 
   await t.test('finished runs never show a stale running row as current; manual recovery reason remains visible', () => {

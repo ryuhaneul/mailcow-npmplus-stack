@@ -9,6 +9,9 @@ export default async function ftsRoutes(app, { state, config }) {
   app.get('/api/admin/fts-status', async () => {
     const { state: stored, damaged } = await state.read();
     const snapshot = stored?.snapshot;
+    const recovery = stored?.unlockHistory?.findLast(record => record.by === 'scheduler' &&
+      ['complete', 'stalled', 'measurement-failed', 'folder-missing', 'folder-changed', 'no-current-folder'].includes(record.reason) &&
+      !(stored.indexBlocked && record.previousRunId === stored.runId));
     return {
       enabled: config.ftsNightly?.enabled ?? false,
       window: { start: config.ftsNightly?.start ?? '03:00', end: config.ftsNightly?.end ?? '06:00', timeZone: 'Asia/Seoul' },
@@ -18,6 +21,7 @@ export default async function ftsRoutes(app, { state, config }) {
       } : null,
       indexBlocked: stored?.indexBlocked ?? false,
       remoteUnknown: stored?.remoteUnknown ? pick(stored.remoteUnknown, ['user', 'mailbox', 'at', 'reason']) : null,
+      lastAutoRecovery: recovery ? { at: recovery.at, measurementFailed: recovery.reason === 'measurement-failed' } : null,
       snapshot: snapshot ? {
         measuredAt: snapshot.measuredAt ?? null,
         incomplete: snapshot.incomplete === true,

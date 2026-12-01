@@ -18,6 +18,13 @@ function group(date) {
   const day=new Date(value);day.setHours(0,0,0,0);const gap=Math.round((today-day)/86400000);
   return gap===0?'오늘':gap===1?'어제':value.toLocaleDateString('ko-KR',{month:'long',day:'numeric'});
 }
+function loadingMessage(progress) {
+  if (!progress) return '메일을 불러오는 중…';
+  if (!progress.indexing) return `메일 검색 중… (${Math.floor(progress.elapsedMs / 1000)}초 경과)`;
+  const {percent,etaSeconds}=progress.indexing;
+  const eta=`${Math.floor(etaSeconds/60)}:${String(etaSeconds%60).padStart(2,'0')}`;
+  return `메일함 검색 색인을 만드는 중… ${percent}% · 남은 시간 약 ${eta}`;
+}
 export default function MailList({currentRoute,reader}) {
   const current=currentRoute || route.value,value=list.value,scoped=scopeSelection.value,failureView=scoped?.failureView,focusedRow=useRef(null);
   useLayoutEffect(()=>{if(focusedRow.current&&document.activeElement===document.body)document.getElementById(`mail-${value.items.some(item=>item.ref===focusedRow.current)?focusedRow.current:value.items[0]?.ref}`)?.focus({preventScroll:true});},[value.items]);
@@ -34,7 +41,7 @@ export default function MailList({currentRoute,reader}) {
     {value.params.view==='spam'&&<SpamBanner/>}
     <ListTools/>
     <ScopeSelectionNotice/><ScopeActionResult/><ScopeActionAnnouncement/><ScopeActionDialog/>
-    <div class="scroll" aria-busy={value.loading}><ul class="list" onFocusCapture={event=>{focusedRow.current=event.target.closest('.m')?.dataset.ref??null;}} onBlurCapture={event=>{if(event.relatedTarget&&!event.currentTarget.contains(event.relatedTarget))focusedRow.current=null;}}>{value.loading&&!value.items.length?<li class="grp" role="status">메일을 불러오는 중…</li>:value.error?<li class="grp" role="alert">{value.error.message}{(failureView||value.error.code==='SEARCH_SLOW')&&<> <button class="btn sm" type="button" onClick={()=>void (failureView?loadFailureMessages(scoped.failurePage?.page??1):loadMessages())}>{failureView?'실패 목록 다시 불러오기':'다시 검색'}</button></>}</li>:!value.items.length?<li class="grp">{failureView?'실패한 메일이 없습니다':'이 보기에 맞는 메일이 없습니다'}</li>:value.items.map((item,index)=><Fragment key={item.ref}>{!failureView&&(index===0||group(value.items[index-1].date)!==group(item.date))&&<li class="grp" role="presentation">{group(item.date)}</li>}<MailRow item={item} mode={mode}/></Fragment>)}</ul></div>
+    <div class="scroll" aria-busy={value.loading}><ul class="list" onFocusCapture={event=>{focusedRow.current=event.target.closest('.m')?.dataset.ref??null;}} onBlurCapture={event=>{if(event.relatedTarget&&!event.currentTarget.contains(event.relatedTarget))focusedRow.current=null;}}>{value.loading&&(!value.items.length||value.searchProgress)?<li class="grp" role="status">{loadingMessage(value.searchProgress)}</li>:value.error?<li class="grp" role="alert">{value.error.message}{(failureView||value.error.code==='SEARCH_JOB_NOT_FOUND')&&<> <button class="btn sm" type="button" onClick={()=>void (failureView?loadFailureMessages(scoped.failurePage?.page??1):loadMessages())}>{failureView?'실패 목록 다시 불러오기':'다시 검색'}</button></>}</li>:!value.items.length?<li class="grp">{failureView?'실패한 메일이 없습니다':'이 보기에 맞는 메일이 없습니다'}</li>:value.items.map((item,index)=><Fragment key={item.ref}>{!failureView&&(index===0||group(value.items[index-1].date)!==group(item.date))&&<li class="grp" role="presentation">{group(item.date)}</li>}<MailRow item={item} mode={mode}/></Fragment>)}</ul></div>
     <div class="foot"><span><span class="kbd">J</span><span class="kbd">K</span> 이동</span><span><span class="kbd">E</span> 보관</span><span><span class="kbd">#</span> {isPermanentDelete(listDeleteFolder())?'영구 삭제':'삭제'}</span><span><span class="kbd">?</span> 단축키 전체</span></div>
   </div><div class="readcol">{reader}</div></section>;
 }

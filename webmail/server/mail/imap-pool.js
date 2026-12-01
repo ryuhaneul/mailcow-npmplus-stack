@@ -198,6 +198,31 @@ export function createImapPool({ config, destroySession, clientFactory = options
       }
     }
   }
+  async function withSearchConnection(session, signal, operation) {
+    const state = stateFor(session);
+    let client;
+    const cancel = () => client?.close();
+    signal.throwIfAborted();
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      client = await connect(state, false, value => { client = value; state.fresh.add(value); });
+      signal.throwIfAborted();
+      if (state.closed) throw expired();
+      // A silent SORT can outlast the normal IMAP timeout. The job owns this socket.
+      client.socket?.setTimeout(0);
+      return await operation(client);
+    } catch (error) {
+      if (state.closed) throw expired();
+      if (!signal.aborted && authRejected(error)) return connectionFailure(error, session);
+      throw error instanceof AppError ? error : unavailable();
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      if (client) {
+        client.close();
+        state.fresh.delete(client);
+      }
+    }
+  }
   async function withMailbox(session, path, operation, options = {}) {
     const state = stateFor(session);
     while (state.workRefresh && !state.closed) {
@@ -320,5 +345,5 @@ export function createImapPool({ config, destroySession, clientFactory = options
       }
     };
   }
-  return { verifyLogin, verifySessionLogin, withMailbox, withRef, watch, withFreshConnection, refreshShared };
+  return { verifyLogin, verifySessionLogin, withMailbox, withRef, watch, withFreshConnection, withSearchConnection, refreshShared };
 }

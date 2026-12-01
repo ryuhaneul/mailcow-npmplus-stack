@@ -1,6 +1,5 @@
-import { handleAuthFailure } from '../api.js';
 import { effect, signal, untracked } from '@preact/signals';
-import { api, checkServerSession, showSessionNotice } from '../api.js';
+import { api, checkServerSession, handleAuthFailure, loadMessagePage, showSessionNotice } from '../api.js';
 import { selection, scopeSelection, selectionScopeKey, updateSelectionPage } from './selection.js';
 import { interruptScopedAction, resetScopedAction, scopedListFrozen } from './scoped-actions.js';
 import { session } from './session.js';
@@ -31,41 +30,59 @@ export async function deleteMessages(refs, folder) {
   const confirmed=await new Promise(resolve=>{deleteConfirmation.value={refs,resolve};});
   if(confirmed && generation===mailboxGeneration)return runAction('delete-forever',refs);
 }
-let requestId = 0, controller, mailboxGeneration = 0;
+let requestId = 0, controller, mailboxGeneration = 0, refreshAfterSearch = false;
 export function isListRoute(value) {return ['inbox','allmail','f','spam','search'].includes(value.name);}
 export function paramsForRoute(value) {return {...defaults,view:value.name==='f'?'folder':value.name==='search'?'allmail':value.name,folder:value.name==='f'?value.value:'',q:value.name==='search'?value.value:(value.q||'')};}
 function context(value) {return JSON.stringify(value);}
 export function notify(error) {
   if (!['NO_SESSION','SESSION_EXPIRED'].includes(error.code))toast.value={kind:'error',message:error.message};
 }
-export function cancelListLoad() {requestId++;controller?.abort();if(list.value.loading)list.value={...list.value,loading:false};}
+function canRefreshList() {
+  const code=list.value.error?.code;
+  return code!=='SEARCH_SUPERSEDED' && code!=='SEARCH_JOB_NOT_FOUND' &&
+    session.value?.step==='done' && !scopedListFrozen() && !scopeSelection.value?.failureView && isListRoute(route.value);
+}
+export function cancelListLoad({refresh=true}={}) {
+  const id=++requestId, deferred=refresh && refreshAfterSearch;
+  refreshAfterSearch=false;controller?.abort();
+  if(list.value.loading)list.value={...list.value,loading:false,searchProgress:null};
+  if(deferred)queueMicrotask(()=>{if(id===requestId && canRefreshList())void loadMessages();});
+}
 export async function loadMessages(patch = {}, {preserveScopeResult=false} = {}) {
   const params={...list.value.params,...patch};
   const scopeChanged=selectionScopeKey(params)!==selectionScopeKey(list.value.params);
   if(!scopeChanged && ['preparing','running','stopping'].includes(scopeSelection.value?.status) && !preserveScopeResult)return;
   if(scopeChanged || (!preserveScopeResult && ['stopped','error','completed'].includes(scopeSelection.value?.status)))resetScopedAction();
+  refreshAfterSearch=false;
   controller?.abort();controller=new AbortController();const id=++requestId;
   const changed=context(params)!==context(list.value.params);
   if(changed){selection.value=new Set();cursor.value=null;}
-  list.value={...list.value,params,loading:true,error:null,resultView:'mailbox',...(changed?{items:[],total:0}:{})};
+  list.value={...list.value,params,loading:true,error:null,searchProgress:null,resultView:'mailbox',...(changed?{items:[],total:0}:{})};
   const query=new URLSearchParams(Object.entries(params).filter(([,value])=>value!==''));
   try {
-    const result=await api(`/api/messages?${query}`,{signal:controller.signal});
+    const result=await loadMessagePage(query,{signal:controller.signal,onProgress:progress=>{
+      if(id===requestId)list.value={...list.value,searchProgress:progress};
+    }});
     if(id!==requestId)return;
-    list.value={...list.value,...result,loading:false,resultView:'mailbox'};
+    list.value={...list.value,...result,loading:false,searchProgress:null,resultView:'mailbox'};
     updateSelectionPage(result.items);
     selection.value=new Set([...selection.value].filter(ref=>result.items.some(item=>item.ref===ref)));
     if(!result.items.some(item=>item.ref===cursor.value))cursor.value=result.items[0]?.ref ?? null;
   } catch(error) {
     if(id!==requestId || error.name==='AbortError')return;
-    list.value={...list.value,loading:false,error,items:[],total:0};updateSelectionPage([]);selection.value=new Set();notify(error);
+    list.value={...list.value,loading:false,searchProgress:null,error,items:[],total:0};updateSelectionPage([]);selection.value=new Set();notify(error);
+  } finally {
+    if(id===requestId && refreshAfterSearch){
+      refreshAfterSearch=false;
+      if(canRefreshList())void loadMessages();
+    }
   }
 }
 // Failed rows come from the server's receipt record, never from the original query.
 export async function loadFailureMessages(page=1,pageSize=50) {
   const value=scopeSelection.value;
   if(!value?.selectionId)return;
-  cancelListLoad();const id=requestId,selectionId=value.selectionId;
+  cancelListLoad({refresh:false});const id=requestId,selectionId=value.selectionId;
   scopeSelection.value={...value,selected:false,failureView:true};
   selection.value=new Set();cursor.value=null;
   list.value={...list.value,items:[],total:0,loading:true,error:null,resultView:'failed'};
@@ -135,7 +152,10 @@ export function connectMailboxEvents() {
       const value=JSON.parse(event.data);
       folders.value={...folders.value,folders:folders.value.folders.map(folder=>folder.path===value.path?{...folder,unseen:value.unseen,total:value.total}:folder)};
       const params=list.value.params;
-      if(!scopedListFrozen() && !scopeSelection.value?.failureView && isListRoute(route.value) && (params.view==='allmail'||params.q||(params.view==='inbox'&&value.path==='INBOX')||params.folder===value.path))void loadMessages();
+      if(canRefreshList() && (params.view==='allmail'||params.q||(params.view==='inbox'&&value.path==='INBOX')||params.folder===value.path)){
+        if(params.q.trim() && list.value.loading)refreshAfterSearch=true;
+        else void loadMessages();
+      }
     });
     connection.addEventListener('quota',event=>{if(stopped||session.value?.step!=='done')return;const quota=JSON.parse(event.data);storage.value={...storage.value,quota};});
     connection.addEventListener('session',event=>{const value=JSON.parse(event.data);connection.close();if(value.state==='unavailable'){handleAuthFailure({code:'OTP_UNAVAILABLE'});return;}void confirm();});
@@ -146,7 +166,7 @@ export function connectMailboxEvents() {
 }
 
 export function resetMailbox() {
-  settleDeleteConfirmation();cancelListLoad();resetScopedAction();updateSelectionPage([]);mailboxGeneration++;searchRuleSeed.value=null;listLocation.value='inbox';acting.value=false;selection.value=new Set();cursor.value=null;
+  settleDeleteConfirmation();cancelListLoad({refresh:false});resetScopedAction();updateSelectionPage([]);mailboxGeneration++;searchRuleSeed.value=null;listLocation.value='inbox';acting.value=false;selection.value=new Set();cursor.value=null;
   list.value={params:{...defaults},items:[],total:0,loading:false,error:null};
 }
 

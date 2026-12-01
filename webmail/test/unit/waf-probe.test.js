@@ -67,7 +67,7 @@ async function fakeServer(options = {}) {
     else if (req.url === '/api/drafts') data = { draftRef: 'synthetic-ref' };
     else if (req.url === '/api/send') data = { ok: true };
     else if (req.url === '/api/attachments') data = { id: 'synthetic-attachment', size: 20 * 1024 * 1024 };
-    else if (req.url.startsWith('/api/messages?')) data = { items: [], total: 0 };
+    else if (req.url.startsWith('/api/messages?') && req.method === 'POST') { res.statusCode = 202; data = { jobId: 'synthetic-job', state: 'running' }; }
     else { res.statusCode = 422; data = { error: { code: 'PW_MISMATCH', message: '새 암호 불일치' } }; }
     res.end(JSON.stringify(data));
   });
@@ -112,7 +112,7 @@ test('real fake-server probe sends the full R-WAF bundle with cookies/CSRF and r
     assert.doesNotThrow(() => validateDocument(rules[0].body.doc, { internalDomains: [], folders: [] }));
     assert.deepEqual(rules[1].body.doc, original); assert.equal(rules[1].body.baseRev, 2);
     assert.ok(requests.find(req => req.path === '/api/attachments').size > 20 * 1024 * 1024);
-    assert.ok(requests.some(req => req.path.startsWith('/api/messages?') && decodeURIComponent(req.path).includes('${value}')));
+    assert.ok(requests.some(req => req.method === 'POST' && req.path.startsWith('/api/messages?') && decodeURIComponent(req.path).includes('${value}')));
     const password = requests.find(req => req.path === '/api/password').body;
     assert.equal(password.current, credentials.password); assert.notEqual(password.next, password.next2);
     assert.ok(requests.slice(1).every(req => req.headers.cookie.includes('webmail_sid=') && req.headers['x-webmail-csrf'] === 'synthetic-csrf'));
@@ -255,6 +255,12 @@ test('template and notice HTML WAF exemptions keep exact hosts, methods and JSON
     const rules = conf.match(/SecRule REQUEST_HEADERS:Host[^\n]+\n[^\n]+\n[^\n]+/g);
     const ids = [...conf.matchAll(/id:(\d+),/g)].map(match => match[1]);
     assert.equal(new Set(ids).size, ids.length);
+    const searchRules = rules.filter(rule => rule.includes('@streq /api/messages"'));
+    assert.equal(searchRules.length, 2);
+    for (const rule of searchRules) {
+      assert.ok(rule.includes('@streq POST"'));
+      assert.equal(rule.split('t:none,').at(-1), 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:q"');
+    }
     for (const [method, path, fields] of rows) {
       const matches = rules.filter(rule => rule.includes(`@streq ${method}"`) && rule.includes(`@${path.startsWith('^') ? 'rx' : 'streq'} ${path}"`));
       assert.equal(matches.length, path.includes('/admin/') ? 1 : 2);

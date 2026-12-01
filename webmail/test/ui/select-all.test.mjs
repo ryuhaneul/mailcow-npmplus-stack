@@ -93,7 +93,7 @@ async function installSelectionApi(page, {inbox = 1848, handlers = {}} = {}) {
     model.requests.push(record);
     try {
       const reply = json => route.fulfill({json,headers:{'Cache-Control':'no-store'}});
-      if (path === '/api/messages' && request.method() === 'GET') {
+      if (path === '/api/messages' && ['GET','POST'].includes(request.method())) {
         const scope = scopeOf(Object.fromEntries([...url.searchParams].filter(([key]) => key in scopeOf())));
         const rows = matching(model.rows,scope), pageNumber = Number(url.searchParams.get('page') || 1), pageSize = Number(url.searchParams.get('pageSize') || 50);
         if (handlers.list) return await handlers.list({route,record,model,scope,rows,reply});
@@ -130,7 +130,7 @@ async function installSelectionApi(page, {inbox = 1848, handlers = {}} = {}) {
       await route.fulfill({status:500,json:{error:{code:'TEST_CONTRACT',message:error.message}}});
     }
   });
-  model.posts = () => model.requests.filter(record => record.method === 'POST');
+  model.posts = () => model.requests.filter(record => record.method === 'POST' && record.path !== '/api/messages');
   model.prepares = () => model.requests.filter(record => record.path === '/api/messages/selections');
   model.executions = () => model.requests.filter(record => record.path === '/api/messages/actions/scope');
   return model;
@@ -221,7 +221,7 @@ await test('select-all: selection, confirmation and recovery', async t => {
     await page.getByRole('button',{name:/조건에 맞는 메일 .*통 모두 선택/}).click();
   }
   async function waitList(page, action) {
-    const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/messages' && response.request().method() === 'GET');
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/messages');
     await action();await response;
     await expect(page.locator('.mailview .scroll')).toHaveAttribute('aria-busy','false');
   }

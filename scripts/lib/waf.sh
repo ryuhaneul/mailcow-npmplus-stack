@@ -72,7 +72,7 @@ waf_render_crs_after_conf() (
         _waf_webmail_exempt "$host" "$((base+1))" POST /api/send 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.html,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.subject'
         _waf_webmail_exempt "$host" "$((base+2))" POST /api/templates 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.html,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.subject'
         _waf_webmail_exempt "$host" "$((base+3))" PUT '^/api/templates/[A-Za-z0-9_-]{20,}$' 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.html,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.subject' rx
-        _waf_webmail_exempt "$host" "$((base+10))" GET /api/messages 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:q'
+        _waf_webmail_exempt "$host" "$((base+10))" POST /api/messages 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:q'
         _waf_webmail_exempt "$host" "$((base+20))" POST /api/auth/login 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.password'
         _waf_webmail_exempt "$host" "$((base+30))" POST /api/password 'ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.current,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.next,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:json.next2'
         base=$((base+100))

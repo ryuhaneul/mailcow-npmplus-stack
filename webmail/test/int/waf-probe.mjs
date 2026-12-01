@@ -14,7 +14,8 @@ export function classifyResponse({ status, contentType = '', body, failed = fals
   const object = value && typeof value === 'object' && !Array.isArray(value);
   const appError = object && typeof value.error?.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(value.error.code) && typeof value.error?.message === 'string';
   const keys = successKeys[path];
-  const appSuccess = object && status >= 200 && status < 300 && keys?.every(key => Object.hasOwn(value, key));
+  const acceptedSearch = path === '/api/messages' && status === 202 && value?.state === 'running' && typeof value.jobId === 'string';
+  const appSuccess = acceptedSearch || (object && status >= 200 && status < 300 && keys?.every(key => Object.hasOwn(value, key)));
   if (/^application\/json\b/i.test(contentType) && (appError || appSuccess)) {
     return { source: '웹메일 앱 JSON', business: appError ? `거절:${value.error.code}` : '성공', value };
   }
@@ -83,7 +84,7 @@ export async function runProbe(base, { email, password, request = fetch, timeout
     const form = new FormData();
     form.append('file', new Blob([new Uint8Array(20 * 1024 * 1024)], { type: 'application/octet-stream' }), 'synthetic-20mb.bin');
     await send('첨부 업로드 20MiB', 'POST', '/api/attachments', form);
-    await send('특수문자 검색어', 'GET', `/api/messages?view=allmail&q=${encodeURIComponent('견적 "quote" ${value}; \\ <>& %_')}`);
+    await send('특수문자 검색어', 'POST', `/api/messages?view=allmail&q=${encodeURIComponent('견적 "quote" ${value}; \\ <>& %_')}`);
     await send('암호 변경 불일치 거절', 'POST', '/api/password', { current: password, next: 'Synthetic-probe-next-1!', next2: 'Synthetic-probe-next-2!' });
   } finally {
     if (savedRev !== undefined) {

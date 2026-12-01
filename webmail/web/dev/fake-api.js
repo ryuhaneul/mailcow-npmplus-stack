@@ -103,7 +103,7 @@ export function createFakeApi({ variant = 'a', authenticated = false, contrastMe
     if(path==='/api/events'){
       response.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});response.write(': ready\n\n');streams.add(response);response.on('close',()=>streams.delete(response));return;
     }
-    if(path==='/api/messages'&&request.method==='GET'){
+    if(path==='/api/messages'&&['GET','POST'].includes(request.method)){
       const query=new URL(request.url,'http://localhost').searchParams,view=query.get('view')||'inbox',q=query.get('q')||'',folder=query.get('folder')||'',selected=view==='spam'?'Junk':view==='folder'?folder:'INBOX';
       const scoped=['Junk','Trash'].includes(selected)||state.folders.some(folder=>folder.path===selected&&folder.specialUse==='\\Trash'),all=!scoped&&(view==='allmail'||q.trim());
       let parsed;try{parsed=parseSearch(q);}catch(error){return send(response,400,{error});}

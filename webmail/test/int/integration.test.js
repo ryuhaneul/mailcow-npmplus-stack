@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { createConnection } from 'node:net';
+import { setTimeout as wait } from 'node:timers/promises';
 import { integration, api, login, imap, sieve, scratch, message, email, password, unique, cleanup, eventually, required, waitForPreview } from './lib/runtime.js';
 import { mailboxStatus, fetchOriginals, getMetadata, setMetadata } from '../../server/mail/imap-raw.js';
 import { decodeRef, encodeRef } from '../../server/mail/ref.js';
@@ -442,7 +443,12 @@ integration('core', '가상 목록 원본 ref로 읽음·별표·이동·휴지�
       if (found.length) await direct.messageDelete(found.join(','), { uid: true });
     }
   });
-  const listing = await web.get(`/api/messages?view=allmail&q=${encodeURIComponent(subject)}`);
+  const job = await web.request('POST', `/api/messages?view=allmail&q=${encodeURIComponent(subject)}`, undefined, 202);
+  let listing = job;
+  while (listing.state === 'running') {
+    await wait(2000, undefined, { signal: t.signal });
+    listing = await web.get(`/api/messages/search-jobs/${encodeURIComponent(job.jobId)}`);
+  }
   assert.equal(listing.items.length, 1);
   let ref = listing.items[0].ref;
   assert.equal(decodeRef(ref).path, folder);

@@ -105,19 +105,144 @@ test('shared folder labels identify owners and translate each relative path segm
   assert.equal(folderLabel({path:'Shared/INBOX',name:'INBOX',shared:true}),'INBOX');
 });
 
-test('SEARCH_SLOW stays in the list and retry preserves the same search parameters', async t => {
+test('search job polls until results arrive and keeps the list query and page', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
   const paths = [];
-  setup(t, async path => {
+  setup(t, async (path, options) => {
     paths.push(path);
-    return paths.length === 1 ? Response.json({ error: { code: 'SEARCH_SLOW', message: '메일함 검색 색인을 만드는 중이에요. 잠시 뒤 다시 검색해 주세요.' } }, { status: 503 }) : result(rows);
+    if (paths.length === 1) {
+      assert.equal(options.method,'POST');
+      assert.equal(options.headers.get('X-Webmail-CSRF'),'synthetic-csrf');
+      return Response.json({jobId:'test-job',state:'running',elapsedMs:0,indexing:null},{status:202});
+    }
+    assert.equal(options.method,'GET');
+    if (paths.length === 2) return Response.json({jobId:'test-job',state:'running',elapsedMs:2000,indexing:{percent:18,etaSeconds:65}});
+    return result(rows);
   });
-  await loadMessages({ view: 'allmail', q: '제목:견적' });
-  assert.equal(list.value.error.code, 'SEARCH_SLOW');
+  const pending=loadMessages({view:'allmail',q:'제목:견적',page:2});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.value.searchProgress.indexing,null);
   assert.equal(list.value.items.length, 0);
-  await loadMessages();
-  assert.equal(paths[0], paths[1]);
+  t.mock.timers.tick(2000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(list.value.searchProgress.indexing,{percent:18,etaSeconds:65});
+  t.mock.timers.tick(2000);
+  await pending;
+  const query=new URL(paths[0],'http://localhost').searchParams;
+  assert.equal(query.get('q'),'제목:견적');
+  assert.equal(query.get('page'),'2');
+  assert.deepEqual(paths.slice(1),['/api/messages/search-jobs/test-job','/api/messages/search-jobs/test-job']);
   assert.equal(list.value.error, null);
+  assert.equal(list.value.searchProgress,null);
   assert.equal(list.value.items.length, 3);
+});
+
+test('a changed search cancels the old id without letting it replace newer results', async t => {
+  const requests=[];
+  setup(t,async(path,{method,keepalive})=>{
+    requests.push({path,method,keepalive});
+    if (method==='DELETE') return new Response(null,{status:204});
+    if (path.includes('q=old')) return Response.json({jobId:'old-job',state:'running',elapsedMs:0,indexing:null},{status:202});
+    return result(rows);
+  });
+  const old=loadMessages({q:'old'});
+  await new Promise(resolve=>setImmediate(resolve));
+  await loadMessages({q:'new'});
+  await old;
+  assert.deepEqual(requests.filter(({path})=>path.includes('/search-jobs/')),[{path:'/api/messages/search-jobs/old-job',method:'DELETE',keepalive:true}]);
+  assert.equal(list.value.params.q,'new');
+  assert.equal(list.value.items.length,3);
+});
+
+for(const outcome of ['success','poll failure','poll abort','cancel']) test(`mailbox SSE refreshes the results once after search ${outcome}`, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const previous=globalThis.EventSource;
+  let stream;
+  globalThis.EventSource=class {
+    listeners={};
+    constructor(){stream=this;}
+    addEventListener(name,handler){this.listeners[name]=handler;}
+    close(){}
+  };
+  const requests=[];
+  let starts=0;
+  setup(t,async(path,{method})=>{
+    requests.push({path,method});
+    if(method==='POST'){
+      const jobId=++starts===1?'original':'refresh';
+      return Response.json({jobId,state:'running',elapsedMs:0,indexing:null},{status:202});
+    }
+    if(method==='DELETE')return new Response(null,{status:204});
+    assert.equal(method,'GET');
+    if(!path.endsWith('/original'))return result([rows[0]]);
+    if(outcome==='poll failure')return Response.json({error:{code:'MAIL_UNAVAILABLE',message:'합성 검색 실패'}},{status:503});
+    if(outcome==='poll abort')throw new DOMException('Synthetic poll cancellation','AbortError');
+    return result([]);
+  });
+  route.value=parseRoute('#search/invoice');
+  const close=connectMailboxEvents();
+  t.after(()=>{close();globalThis.EventSource=previous;});
+  const pending=loadMessages({view:'allmail',q:'invoice'});
+  await new Promise(resolve=>setImmediate(resolve));
+  for(const total of [4,5])stream.listeners.mailbox({data:JSON.stringify({path:'INBOX',unseen:1,total})});
+  assert.equal(requests.length,1);
+  if(outcome==='cancel')cancelListLoad();
+  else t.mock.timers.tick(2000);
+  await pending;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.length,3);
+  assert.equal(requests[1].path,'/api/messages/search-jobs/original');
+  assert.equal(requests[2].path,requests[0].path);
+  t.mock.timers.tick(2000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests.map(({method})=>method),['POST',outcome==='cancel'?'DELETE':'GET','POST','GET']);
+  assert.deepEqual(list.value.items.map(({ref})=>ref),[rows[0].ref]);
+});
+
+test('mailbox SSE cannot restart a search superseded by another window', async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const previous=globalThis.EventSource;
+  let stream;
+  globalThis.EventSource=class {
+    listeners={};
+    constructor(){stream=this;}
+    addEventListener(name,handler){this.listeners[name]=handler;}
+    close(){}
+  };
+  const methods=[];
+  let startResponse, status, code;
+  setup(t,async(path,{method})=>{
+    methods.push(method);
+    if(method==='POST')return startResponse;
+    assert.equal(path,'/api/messages/search-jobs/original');
+    return Response.json({error:{code,message:'합성 검색 종료'}},{status});
+  });
+  route.value=parseRoute('#search/invoice');
+  const close=connectMailboxEvents();
+  t.after(()=>{close();globalThis.EventSource=previous;});
+  const mailbox=()=>stream.listeners.mailbox({data:JSON.stringify({path:'INBOX',unseen:1,total:4})});
+  for([status,code] of [[409,'SEARCH_SUPERSEDED'],[404,'SEARCH_JOB_NOT_FOUND']]){
+    methods.length=0;
+    const start=Promise.withResolvers();
+    startResponse=start.promise;
+    const pending=loadMessages({view:'allmail',q:'invoice'});
+    if(status===404){
+      start.resolve(Response.json({jobId:'original',state:'running',elapsedMs:0,indexing:null},{status:202}));
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    mailbox();
+    if(status===409)start.resolve(Response.json({error:{code,message:'합성 검색 종료'}},{status}));
+    else t.mock.timers.tick(2000);
+    // A manual retry can still start a fresh search.
+    startResponse=result([rows[0]]);
+    await pending;
+    assert.equal(list.value.error?.code,code);
+    mailbox();
+    assert.deepEqual(methods,status===409?['POST']:['POST','GET']);
+    await loadMessages();
+    assert.equal(methods.at(-1),'POST');
+    assert.equal(list.value.items[0]?.ref,rows[0].ref);
+  }
 });
 
 test('permanent deletion in Trash and Junk requires confirmation and waits for success', async t=>{

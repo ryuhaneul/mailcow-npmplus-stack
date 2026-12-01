@@ -12,6 +12,7 @@ import { decodeRef, encodeRef, originalRefs } from '../../server/mail/ref.js';
 import { scopeOptions, resolveListScope, sortUids, searchUids, resolveCandidateSources, matchesFolderFilters } from '../../server/mail/list-query.js';
 import { validateDocument } from '../../server/sieve/model.js';
 import { createApp as createBaseApp } from '../../server/app.js';
+import imapParser from 'imapflow/lib/handler/imap-parser.js';
 import { otpConfig, otpEnv, createOtpFixture } from './helpers/otp-fixture.js';
 const createApp = options => createBaseApp({ ...options, config: { ...otpConfig, ...options.config }, otp: { store: createOtpFixture().store } });
 
@@ -220,57 +221,229 @@ test('SSE mailbox change: watch invalidates only the matching session list cache
   assert.equal(f.client.sorts.length, 3);
 });
 
-for (const query of ['view=allmail&q=invoice', 'view=folder&folder=Trash&q=invoice']) test(`search timeout: ${query} returns SEARCH_SLOW at 50s, reconnects work and preserves SSE monitor`, async t => {
+async function searchFixture(t) {
   const config = { publicHostnames: ['newmail.example.com'], trustProxy: ['127.0.0.0/8'], logLevel: 'silent', sessionIdleMin: 480, sessionMaxHours: 24, imapHost: 'imap.example.com', imapPort: 993, mailTlsMode: 'verify', mailTlsServername: 'mail.example.com', brandName: '메일' };
-  const tempRoot = await mkdtemp(join(tmpdir(), 'webmail-search-timeout-')), clients = [];
-  let started = false;
-  const app = await createApp({ config, logger: false, auth: { tempRoot, clientFactory: options => {
-    const client = new ListImap(options), exec = client.exec.bind(client);
-    clients.push(client);
-    client.close = () => { client.usable = false; client.emit('close'); };
-    client.mailboxOpen = async path => { await client.getMailboxLock(path); return client.mailbox; };
-    client.idle = async () => new Promise(() => {});
-    client.exec = async (...args) => {
-      if (client.slow && args[0] === 'UID SORT') {
-        started = true;
-        return new Promise((_resolve, reject) => client.once('close', () => reject(new Error('synthetic closed command'))));
-      }
-      return exec(...args);
-    };
-    return client;
-  } } });
-  let stop;
+  const tempRoot = await mkdtemp(join(tmpdir(), 'webmail-search-job-'));
+  const clients = [], searches = [];
+  const app = await createApp({
+    config, logger: false, messages: { searchNow: () => Date.now() },
+    auth: { tempRoot, clientFactory: options => {
+      const client = new ListImap(options), exec = client.exec.bind(client);
+      clients.push(client);
+      client.socket = { setTimeout(ms) { client.socketTimeout = ms; } };
+      client.close = () => { client.usable = false; client.emit('close'); };
+      client.mailboxOpen = async path => { await client.getMailboxLock(path); return client.mailbox; };
+      client.idle = async () => new Promise(() => {});
+      client.exec = async (...args) => {
+        if (client.socketTimeout === 0 && args[0] === 'UID SORT') {
+          const { promise, resolve, reject } = Promise.withResolvers();
+          const closed = () => reject(new Error('synthetic closed command'));
+          searches.push({ client, release: resolve, onOk: args[2].untagged.OK });
+          client.once('close', closed);
+          try { await promise; } finally { client.off('close', closed); }
+        }
+        return exec(...args);
+      };
+      return client;
+    } },
+  });
   app.directory.mailboxName = async email => email;
-  t.after(async () => { stop?.(); await app.close(); await rm(tempRoot, { recursive: true, force: true }); });
-  const logged = await app.inject({ method: 'POST', url: '/api/auth/login', headers: { origin: 'https://newmail.example.com' }, payload: { email: 'user@example.com', password: 'synthetic-search-password' } });
-  assert.equal(logged.statusCode, 200);
-  const headers = { cookie: logged.headers['set-cookie'].split(';')[0] };
-  const session = await app.sessions.get(headers.cookie.split('=')[1]);
+  t.after(async () => { await app.close(); await rm(tempRoot, { recursive: true, force: true }); });
+  const origin = 'https://newmail.example.com';
+  async function login(email = 'user@example.com') {
+    const logged = await app.inject({ method: 'POST', url: '/api/auth/login', headers: { origin }, payload: { email, password: 'synthetic-search-password' } });
+    assert.equal(logged.statusCode, 200);
+    const headers = { cookie: logged.headers['set-cookie'].split(';')[0], origin, 'x-webmail-csrf': logged.json().csrf };
+    return {
+      headers,
+      session: await app.sessions.get(headers.cookie.split('=')[1]),
+      start: async query => {
+        const response = await app.inject({ method: 'POST', url: '/api/messages?' + query, headers });
+        assert.equal(response.statusCode, 202);
+        assert.equal(response.headers['cache-control'], 'no-store');
+        return response.json();
+      },
+      poll: id => app.inject({ url: '/api/messages/search-jobs/' + id, headers }),
+      cancel: id => app.inject({ method: 'DELETE', url: '/api/messages/search-jobs/' + id, headers }),
+    };
+  }
+  return { app, clients, searches, login };
+}
+
+for (const query of ['view=allmail&q=invoice', 'view=folder&folder=Trash&q=invoice']) test(`search job: ${query} runs past 60s and returns paginated results without interrupting work or SSE`, async t => {
+  const { app, clients, searches, login } = await searchFixture(t);
+  const health = await app.inject({ url: '/healthz' });
+  assert.equal(health.statusCode, 200);
+  assert.deepEqual(health.json(), { ok: true });
+  const web = await login();
   let notifications = 0;
-  stop = app.imap.watch(session, () => notifications++);
-  for (let i = 0; i < 5; i++) await nextTurn();
-  const monitor = clients[1];
+  const stop = app.imap.watch(web.session, () => notifications++);
+  t.after(stop);
+  await nextTurn();
+  const [work, monitor] = clients;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const initial = await web.start(query + '&page=2&pageSize=2');
+  assert.match(initial.jobId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(initial, { jobId: initial.jobId, state: 'running', elapsedMs: 0, indexing: null });
+  await nextTurn();
+  const [search] = searches;
+  assert.equal(search.client.mailbox.path, query.includes('Trash') ? 'Trash' : 'WebmailVirtual/AllMail');
+  const malformed = ['[ALERT] Indexed 101% of the mailbox, ETA 1:00', 'Indexed 30% of the mailbox, ETA 0:99', 'Searched 30% of the mailbox, ETA 0:12'];
+  for (const line of malformed) search.onOk(await imapParser(Buffer.from('* OK ' + line)));
+  assert.equal((await web.poll(initial.jobId)).json().indexing, null);
+  search.onOk(await imapParser(Buffer.from('* OK Indexed 34% of the mailbox, ETA 2:07')));
+  t.mock.timers.tick(65000);
+  const running = await web.poll(initial.jobId);
+  assert.equal(running.statusCode, 200);
+  assert.deepEqual(running.json(), { jobId: initial.jobId, state: 'running', elapsedMs: 65000, indexing: { percent: 34, etaSeconds: 127 } });
+  assert.equal(search.client.usable, true);
+  assert.equal(work.usable, true);
   assert.equal(monitor.usable, true);
-  clients[0].slow = true;
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  let settled = false;
-  const pending = app.inject({ url: '/api/messages?' + query, headers }).then(response => { settled = true; return response; });
-  for (let i = 0; i < 5; i++) await nextTurn();
-  assert.equal(started, true);
-  t.mock.timers.tick(49999); await nextTurn(); assert.equal(settled, false);
+  monitor.emit('exists', { count: 6 });
+  assert.equal(notifications, 1);
+  assert.equal((await app.inject({ url: '/api/messages', headers: web.headers })).json().total, 5);
+  search.onOk(await imapParser(Buffer.from('* OK Mailbox indexing finished')));
+  assert.equal((await web.poll(initial.jobId)).json().indexing, null);
+  search.release();
+  await nextTurn();
+  const response = await web.poll(initial.jobId);
+  assert.equal(response.statusCode, 200);
+  const { total, page, pageSize, items } = response.json();
+  assert.deepEqual({ total, page, pageSize }, { total: 5, page: 2, pageSize: 2 });
+  assert.deepEqual(items.map(item => decodeRef(item.ref).uid), query.includes('Trash') ? [3, 2] : [103, 102]);
+  assert.equal(search.client.usable, false);
+  assert.equal(work.usable, true);
+  assert.equal(monitor.usable, true);
+});
+
+test('search job: only the starting session can use an id, and a new search replaces the old account job', async t => {
+  const { app, searches, login } = await searchFixture(t);
+  const first = await login(), otherAccount = await login('other@example.com'), sameAccount = await login();
+  const old = await first.start('q=old');
+  await nextTurn();
+  assert.equal(searches[0].client.usable, true);
+  for (const other of [otherAccount, sameAccount]) {
+    const rejected = await other.poll(old.jobId);
+    assert.equal(rejected.statusCode, 404);
+    assert.equal(rejected.json().error.code, 'SEARCH_JOB_NOT_FOUND');
+    assert.equal(rejected.headers['www-authenticate'], undefined);
+    assert.equal((await other.cancel(old.jobId)).statusCode, 404);
+  }
+  const noSession = await app.inject({ url: '/api/messages/search-jobs/' + old.jobId });
+  assert.equal(noSession.statusCode, 403);
+  assert.equal(noSession.headers['www-authenticate'], undefined);
+  assert.equal(searches[0].client.usable, true);
+  const invalid = await app.inject({ method: 'POST', url: '/api/messages?q=from%3A', headers: sameAccount.headers });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(searches[0].client.usable, true);
+  const replacement = await sameAccount.start('q=new');
+  await nextTurn();
+  assert.notEqual(replacement.jobId, old.jobId);
+  assert.equal((await first.poll(old.jobId)).statusCode, 404);
+  assert.equal(searches[0].client.usable, false);
+  assert.equal(searches[1].client.usable, true);
+  const withoutCsrf = await app.inject({ method: 'DELETE', url: '/api/messages/search-jobs/' + replacement.jobId, headers: { ...sameAccount.headers, 'x-webmail-csrf': '' } });
+  assert.equal(withoutCsrf.statusCode, 403);
+  assert.equal((await sameAccount.cancel(replacement.jobId)).statusCode, 204);
+  assert.equal(searches[1].client.usable, false);
+  assert.equal((await sameAccount.poll(replacement.jobId)).statusCode, 404);
+});
+
+for (const cancelLatest of [false, true]) test(`search job: delayed authentication cannot replace a newer job (cancelled=${cancelLatest})`, async t => {
+  const { app, searches, login } = await searchFixture(t);
+  const older = await login(), newer = await login();
+  const initial = await older.start('q=initial');
+  await nextTurn();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const checkAccess = app.otp.checkAccess;
+  let delay = true;
+  app.otp.checkAccess = async (session, binding) => {
+    if (delay && session === older.session) {
+      delay = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return checkAccess(session, binding);
+  };
+  const delayed = app.inject({ method: 'POST', url: '/api/messages?q=older', headers: older.headers });
+  try {
+    await entered.promise;
+    const latest = await newer.start('q=newer');
+    await nextTurn();
+    assert.equal((await older.poll(initial.jobId)).statusCode, 404);
+    assert.equal(searches[0].client.usable, false);
+    if (cancelLatest) assert.equal((await newer.cancel(latest.jobId)).statusCode, 204);
+    release.resolve();
+    const rejected = await delayed;
+    assert.equal(rejected.statusCode, 409);
+    assert.equal(rejected.json().error.code, 'SEARCH_SUPERSEDED');
+    assert.equal(searches.length, 2);
+    assert.equal(searches[1].client.usable, !cancelLatest);
+    if (!cancelLatest) assert.equal((await newer.poll(latest.jobId)).json().state, 'running');
+  } finally {
+    release.resolve();
+    await delayed;
+  }
+});
+
+test('search job: only a POST with a valid Origin and CSRF can start or replace a search', async t => {
+  const { app, searches, login } = await searchFixture(t);
+  const web = await login();
+  const active = await web.start('q=active');
+  await nextTurn();
+  const url = '/api/messages?q=unexpected';
+  for (const method of ['GET', 'HEAD']) {
+    assert.equal((await app.inject({ method, url, headers: web.headers })).statusCode, 400);
+  }
+  for (const [headers, code] of [
+    [{ ...web.headers, origin: 'https://other.example.com' }, 'BAD_ORIGIN'],
+    [{ ...web.headers, 'x-webmail-csrf': '' }, 'CSRF'],
+  ]) {
+    const rejected = await app.inject({ method: 'POST', url, headers });
+    assert.equal(rejected.statusCode, 403);
+    assert.equal(rejected.json().error.code, code);
+    assert.equal(rejected.headers['www-authenticate'], undefined);
+  }
+  assert.equal((await web.poll(active.jobId)).json().state, 'running');
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].client.usable, true);
+});
+
+test('search job: a URL-encoded form returns 415 and leaves the current job active', async t => {
+  const { app, searches, login } = await searchFixture(t);
+  const web = await login();
+  const active = await web.start('q=active');
+  await nextTurn();
+  const response = await app.inject({
+    method: 'POST',
+    url: '/api/messages?q=unexpected',
+    headers: { ...web.headers, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'q=synthetic-form',
+  });
+  assert.equal(response.statusCode, 415);
+  assert.equal((await web.poll(active.jobId)).json().state, 'running');
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].client.usable, true);
+});
+
+test('search job: polling renews idle expiry, abandonment and logout release the dedicated connection', async t => {
+  const { app, searches, login } = await searchFixture(t);
+  const web = await login();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const idleMs = 600_000;
+  const { jobId } = await web.start('q=abandoned');
+  await nextTurn();
+  t.mock.timers.tick(idleMs - 1);
+  assert.equal((await web.poll(jobId)).json().state, 'running');
+  t.mock.timers.tick(idleMs - 1);
+  assert.equal(searches[0].client.usable, true);
   t.mock.timers.tick(1);
-  const response = await pending;
-  assert.equal(response.statusCode, 503);
-  assert.deepEqual(response.json(), { error: { code: 'SEARCH_SLOW', message: '메일함 검색 색인을 만드는 중이에요. 잠시 뒤 다시 검색해 주세요.' } });
-  assert.equal(response.headers['www-authenticate'], undefined);
-  assert.equal(clients[0].usable, false);
-  assert.equal(monitor.usable, true);
-  monitor.emit('exists', { count: 6 }); assert.equal(notifications, 1);
-  const listed = await app.inject({ url: '/api/messages', headers });
-  assert.equal(listed.statusCode, 200); assert.equal(listed.json().total, 5);
-  const searched = await app.inject({ url: '/api/messages?' + query, headers });
-  assert.equal(searched.statusCode, 200); assert.equal(searched.json().total, 5);
-  assert.equal(clients.length, 3); assert.equal(clients[2].usable, true); assert.equal(monitor.usable, true);
+  assert.equal(searches[0].client.usable, false);
+  assert.equal((await web.poll(jobId)).statusCode, 404);
+  await web.start('q=logout');
+  await nextTurn();
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/logout', headers: web.headers })).statusCode, 204);
+  assert.equal(searches[1].client.usable, false);
 });
 
 test('ordinary list SORT can exceed 50 seconds without SEARCH_SLOW or closing its connection', async t => {

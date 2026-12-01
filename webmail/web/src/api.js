@@ -24,6 +24,41 @@ export async function api(path, { method = 'GET', body, silentSessionErrors = fa
   return payload;
 }
 
+export async function loadMessagePage(query, { signal, onProgress }) {
+  const generation = authGeneration;
+  const method = query.get('q')?.trim() ? 'POST' : 'GET';
+  let result = await api(`/api/messages?${query}`, { method, signal });
+  if (result.state !== 'running') return result;
+  const path = `/api/messages/search-jobs/${encodeURIComponent(result.jobId)}`;
+  const cancel = () => {
+    if (generation === authGeneration) void api(path, { method: 'DELETE', keepalive: true, acceptSession: false }).catch(() => {});
+  };
+  const pagehide = event => { if (!event.persisted) cancel(); };
+  if (signal.aborted) {
+    cancel();
+    signal.throwIfAborted();
+  }
+  signal.addEventListener('abort', cancel, { once: true });
+  globalThis.addEventListener?.('pagehide', pagehide);
+  try {
+    while (result.state === 'running') {
+      onProgress(result);
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
+        const abort = () => { clearTimeout(timer); reject(signal.reason); };
+        const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, 2000);
+        signal.addEventListener('abort', abort, { once: true });
+      });
+      result = await api(path, { signal });
+      signal.throwIfAborted();
+    }
+    return result;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    globalThis.removeEventListener?.('pagehide', pagehide);
+  }
+}
+
 export async function logout() {
   toast.value = null;
   const owner = session.value;

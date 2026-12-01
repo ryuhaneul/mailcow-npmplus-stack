@@ -4,9 +4,9 @@ import { parseSearchQuery } from './search-query.js';
 import { encodeRef, originalRefs, uidSet } from './ref.js';
 
 export const allmail = 'WebmailVirtual/AllMail';
-// Leave 10 seconds before the measured 60-second proxy limit.
+// Bound synchronous searches below the proxy limit.
 const searchTimeout = 50000;
-const slowSearch = () => new AppError(503, 'SEARCH_SLOW', '메일함 검색 색인을 만드는 중이에요. 잠시 뒤 다시 검색해 주세요.');
+const slowSearch = () => new AppError(503, 'SEARCH_SLOW', '메일함 조회 시간이 다 됐어요. 잠시 뒤 다시 시도해 주세요.');
 const atom = value => ({ type: 'ATOM', value });
 const invalid = () => new AppError(400, 'LIST_QUERY_INVALID', '메일 목록 조회 조건을 확인해 주세요.');
 const unavailable = () => new AppError(503, 'MAIL_UNAVAILABLE', '메일 서버에 연결할 수 없어요. 잠시 뒤 다시 시도해 주세요.');
@@ -61,7 +61,7 @@ export async function resolveListScope(session, scope = {}, { imap, budget } = {
 }
 export const sortUids = (client, conditions, searching = false, options = {}) => queryUids(client, conditions, searching, options, true);
 export const searchUids = (client, conditions, searching = false, options = {}) => queryUids(client, conditions, searching, options, false);
-async function queryUids(client, conditions, searching, { budget }, sorted) {
+async function queryUids(client, conditions, searching, { budget, onProgress }, sorted) {
   checkBudget(budget);
   let charset = false;
   const search = conditions.flatMap(condition => {
@@ -73,11 +73,21 @@ async function queryUids(client, conditions, searching, { budget }, sorted) {
   const uids = [];
   checkBudget(budget);
   const remaining = budget?.remainingMs() ?? Infinity;
-  const timeout = Math.min(searching ? searchTimeout : Infinity, remaining);
+  const timeout = Math.min(searching && !onProgress ? searchTimeout : Infinity, remaining);
   const responseType = sorted ? 'SORT' : 'SEARCH';
   const attributes = sorted ? [[atom('REVERSE'), atom('ARRIVAL')], atom('UTF-8'), ...search] : [...(charset ? [atom('CHARSET'), atom('UTF-8')] : []), ...search];
   const request = client.exec(`UID ${responseType}`, attributes, {
-    untagged: { [responseType]: row => { for (const token of row.attributes ?? []) uids.push(Number(token.value)); } },
+    untagged: {
+      [responseType]: row => { for (const token of row.attributes ?? []) uids.push(Number(token.value)); },
+      ...(onProgress && { OK: row => {
+        const message = row.attributes?.find(token => token?.type === 'TEXT')?.value;
+        if (message === 'Mailbox indexing finished') onProgress(null);
+        const match = /^Indexed (\d{1,3})% of the mailbox, ETA (\d+):([0-5]\d)$/.exec(message);
+        if (!match) return;
+        const percent = Number(match[1]), etaSeconds = Number(match[2]) * 60 + Number(match[3]);
+        if (percent <= 100 && Number.isSafeInteger(etaSeconds)) onProgress({ percent, etaSeconds });
+      } }),
+    },
   });
   let timer;
   try {
@@ -91,6 +101,7 @@ async function queryUids(client, conditions, searching, { budget }, sorted) {
       }, timeout);
     })]) : request);
     response.next();
+    onProgress?.(null);
   } finally { clearTimeout(timer); }
   if (uids.some(uid => !Number.isInteger(uid) || uid < 1 || uid > 0xffffffff)) throw unavailable();
   return uids;

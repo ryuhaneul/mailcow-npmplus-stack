@@ -727,11 +727,13 @@ test('compaction committed member corruption fails recovery instead of silently 
 
 const stateJson = async (root, name) => JSON.parse(await fs.readFile(path.join(root, 'state', name + '.json')));
 const putState = (root, name, value) => fs.writeFile(path.join(root, 'state', name + '.json'), JSON.stringify(value));
-const checkpointHash = ({ transactionId, generations }) => digest(JSON.stringify({
-  version: 1, transactionId,
-  generations: Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]])),
-}));
-const snapshotHashes = ({ catalog, checkpoint }) => ({ catalog: digest(JSON.stringify(catalog)), checkpoint: checkpointHash(checkpoint) });
+const canonical = value => {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(name => [name, canonical(value[name])]));
+  return value;
+};
+const checkpointHash = ({ transactionId, generations }) => digest(JSON.stringify(canonical({ version: 1, transactionId, generations })));
+const snapshotHashes = ({ catalog, checkpoint }) => ({ catalog: digest(JSON.stringify(canonical(catalog))), checkpoint: checkpointHash(checkpoint) });
 
 for (const interrupted of [false, true]) {
   test(`legacy checkpoint migration (interrupted=${interrupted}) preserves all generations and gaps`, async t => {
@@ -766,15 +768,27 @@ for (const interrupted of [false, true]) {
 const writePoints = ['beforePending', 'afterPending', 'appendPartial', 'afterAppendSync', 'afterIndex', 'afterCatalog', 'beforeCheckpoint', 'afterCheckpoint', 'beforePendingRemove', 'afterPendingRemove'];
 const compactPoints = ['compactPartial', 'compactAfterStageSync', 'compactBeforePending', 'compactAfterPending', 'compactAfterReplace', 'compactAfterIndex', 'compactAfterCatalog', 'compactBeforeCheckpoint', 'compactAfterCheckpoint', 'beforePendingRemove', 'afterPendingRemove'];
 const deletePoints = ['deleteAfterPending', 'deleteAfterCatalog', 'deleteAfterUnlink', 'beforePendingRemove', 'afterPendingRemove'];
-for (const [type, points, changesClosed] of [
+for (const [type, points, changesClosed, reordered = false] of [
   ['write', writePoints, false], ['write', [...writePoints, 'afterClosed'], true],
   ['compact', compactPoints, false], ['delete', deletePoints, false],
+  ['write', [...writePoints, 'afterClosed'], true, true], ['compact', compactPoints, false, true],
 ]) {
   for (const point of points) {
-    test(`v2 ${type} closed-change=${changesClosed} recovery at ${point} matches state digests`, async t => {
-      const { store, root } = await fixture(t);
+    test(`v2 ${type} closed-change=${changesClosed} reordered=${reordered} recovery at ${point} matches state digests`, async t => {
+      let { store, root } = await fixture(t);
       await store.commit({ records: [row('baseline')], checkpoints: { g: { offset: 1 }, c: { offset: 2, closed: true }, r: { offset: 3, closed: true } } });
       const before = await store.snapshot();
+      const reverseKeys = value => {
+        if (Array.isArray(value)) return value.map(reverseKeys);
+        if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).reverse().map(([name, item]) => [name, reverseKeys(item)]));
+        return value;
+      };
+      if (reordered) {
+        await store.close();
+        await putState(root, 'catalog', reverseKeys(before.catalog));
+        store = await openStore({ root, onDelete: () => {} });
+        t.after(() => store.close());
+      }
       let pending;
       store.fault = async phase => {
         if (['afterPending', 'compactAfterPending', 'deleteAfterPending'].includes(phase)) pending = await stateJson(root, 'pending');
@@ -785,6 +799,12 @@ for (const [type, points, changesClosed] of [
         type === 'compact' ? store.compact({ now: compactNow }) : store.expire({ now: '2027-10-21T00:00:00Z' });
       await assert.rejects(operation, /synthetic interruption/);
       await store.close();
+      if (reordered) {
+        // Also reorder persisted metadata after the journal recorded its digests.
+        for (const name of ['catalog', 'checkpoint', 'checkpoint-closed']) {
+          await putState(root, name, reverseKeys(await stateJson(root, name)));
+        }
+      }
       const committed = type === 'delete' || ['afterCheckpoint', 'compactAfterCheckpoint', 'beforePendingRemove', 'afterPendingRemove'].includes(point);
       const expected = !committed ? snapshotHashes(before) : type === 'delete' ?
         { catalog: pending.afterCatalogDigest, checkpoint: checkpointHash(before.checkpoint) } : pending.afterDigest;
@@ -884,4 +904,18 @@ test('one-line commit at 5000 hours / 1200 closed / 30 open generations meets st
   assert.ok(bytes.pending > 0 && bytes.pending <= 200000, JSON.stringify(bytes));
   assert.ok(Object.values(bytes).reduce((a, b) => a + b, 0) <= catalogBytes + 200000, JSON.stringify(bytes));
   t.diagnostic(JSON.stringify(bytes));
+});
+
+test('orphaned nonempty closed checkpoint prevents pristine initialization and is preserved', async t => {
+  const { store, root } = await fixture(t);
+  await store.commit({ checkpoints: { closed: { offset: 12, closed: true, gaps: [{ start: stamp, end: stamp }] } } });
+  await store.close();
+  const file = path.join(root, 'state/checkpoint-closed.json');
+  const before = await fs.readFile(file);
+  await fs.unlink(path.join(root, 'state/catalog.json'));
+  await fs.unlink(path.join(root, 'state/checkpoint.json'));
+  await assert.rejects(openStore({ root }), { code: 'ARCHIVE_RECOVERY_FAILED' });
+  assert.deepEqual(await fs.readFile(file), before);
+  await assert.rejects(fs.stat(path.join(root, 'state/catalog.json')), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(root, 'state/checkpoint.json')), { code: 'ENOENT' });
 });

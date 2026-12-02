@@ -18,12 +18,13 @@ const emptyCatalog = () => ({ version: 1, transactionId: '0', hours: [] });
 const emptyCheckpoint = () => ({ version: 1, transactionId: '0', generations: {} });
 const key = (entry) => `${entry.source}/${entry.hour}`;
 
-const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const checkpointDigest = ({ transactionId, generations }) => digest({
-  version: 1, transactionId,
-  generations: Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]])),
-});
-const stateDigest = (catalog, checkpoint) => ({ catalog: digest(catalog), checkpoint: checkpointDigest(checkpoint) });
+const digest = value => createHash('sha256').update(JSON.stringify(value, (_, item) =>
+  item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]]))
+    : item)).digest('hex');
+const catalogDigest = ({ version, transactionId, hours }) => digest({ version, transactionId, hours });
+const checkpointDigest = ({ transactionId, generations }) => digest({ version: 1, transactionId, generations });
+const stateDigest = (catalog, checkpoint) => ({ catalog: catalogDigest(catalog), checkpoint: checkpointDigest(checkpoint) });
 const partition = (generations, closed) => Object.fromEntries(Object.entries(generations).filter(([, value]) => (value.closed === true) === closed));
 
 async function syncDir(dir) {
@@ -136,6 +137,10 @@ export class ArchiveStore {
       // this pristine state may finish initialization; never reset archive data.
       const initialCatalog = !this.catalog || (this.catalog.version === 1 && this.catalog.transactionId === '0' && Array.isArray(this.catalog.hours) && this.catalog.hours.length === 0);
       if (initialCatalog && !this.checkpoint && !pending) {
+        const closed = await readJson(this.file('state/checkpoint-closed.json'));
+        if (closed !== null && (closed.version !== 1 || closed.transactionId !== '0' ||
+            !closed.generations || typeof closed.generations !== 'object' || Array.isArray(closed.generations) ||
+            Object.keys(closed.generations).length !== 0)) throw recoveryError();
         try { await fs.stat(this.file('data')); throw recoveryError(); }
         catch (error) { if (error.code !== 'ENOENT') throw error; }
         this.catalog = emptyCatalog();
@@ -553,7 +558,7 @@ export class ArchiveStore {
       const catalog = pending.version === 1 ? pending.afterCatalog : {
         ...this.catalog, hours: this.catalog.hours.filter(entry => !pending.removedKeys.includes(key(entry))),
       };
-      if (pending.version === 2 && digest(catalog) !== pending.afterCatalogDigest) throw recoveryError();
+      if (pending.version === 2 && catalogDigest(catalog) !== pending.afterCatalogDigest) throw recoveryError();
       await atomicJson(this.file('state/catalog.json'), catalog);
       this.catalog = catalog;
       await this.deleteFiles(pending.entries, { recovered: true });
@@ -564,7 +569,7 @@ export class ArchiveStore {
       if (pending.version === 1) {
         if (JSON.stringify(this.catalog) !== JSON.stringify(pending.afterCatalog) || JSON.stringify(this.checkpoint) !== JSON.stringify(pending.afterCheckpoint)) throw recoveryError();
       } else {
-        if (digest(this.catalog) !== pending.afterDigest.catalog || checkpointDigest(this.checkpoint) !== pending.afterDigest.checkpoint ||
+        if (catalogDigest(this.catalog) !== pending.afterDigest.catalog || checkpointDigest(this.checkpoint) !== pending.afterDigest.checkpoint ||
             this.closedTransactionId !== (pending.closedRewritten ? pending.transactionId : pending.previousClosedTransactionId)) throw recoveryError();
       }
       for (const change of pending.changes) {
@@ -587,7 +592,7 @@ export class ArchiveStore {
           else hours.set(change.key, change.before);
         }
         catalog = { version: 1, transactionId: pending.previousTransactionId, hours: [...hours.values()].sort((a, b) => key(a).localeCompare(key(b))) };
-        if (digest(catalog) !== pending.beforeDigest.catalog) throw recoveryError();
+        if (catalogDigest(catalog) !== pending.beforeDigest.catalog) throw recoveryError();
         if (this.closedCheckpoint.transactionId === pending.transactionId && pending.closedRewritten) {
           const generations = new Map(Object.entries(this.closedCheckpoint.generations));
           for (const [name, { before }] of Object.entries(pending.generationChanges)) {
@@ -657,7 +662,7 @@ export class ArchiveStore {
         const afterCatalog = clone(this.catalog);
         const removedKeys = new Set(entries.map(key));
         afterCatalog.hours = afterCatalog.hours.filter((entry) => !removedKeys.has(key(entry)));
-        const pending = { version: 2, type: 'delete', transactionId: this.checkpoint.transactionId, removedKeys: [...removedKeys], entries, afterCatalogDigest: digest(afterCatalog) };
+        const pending = { version: 2, type: 'delete', transactionId: this.checkpoint.transactionId, removedKeys: [...removedKeys], entries, afterCatalogDigest: catalogDigest(afterCatalog) };
         await atomicJson(this.file('state/pending.json'), pending);
         await this.fault('deleteAfterPending');
         await atomicJson(this.file('state/catalog.json'), afterCatalog);

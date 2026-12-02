@@ -31,7 +31,7 @@ async function configuration() {
     key, requiredSources, retention,
     root: env.LOG_ARCHIVE_ROOT ?? '/archive',
     sources: createSources({ dockerRoot: env.LOG_ARCHIVE_DOCKER_ROOT ?? '/docker-containers', npmplusRoot: env.LOG_ARCHIVE_NPMPLUS_ROOT ?? '/npmplus-data', mailcowProject: env.LOG_ARCHIVE_MAILCOW_PROJECT ?? 'mailcowdockerized', webmailProject: env.LOG_ARCHIVE_WEBMAIL_PROJECT ?? 'webmail' }),
-    collectMs: integer('LOG_ARCHIVE_COLLECT_INTERVAL_MS', 1000),
+    collectMs: integer('LOG_ARCHIVE_COLLECT_INTERVAL_MS', 10000),
     expireMs: integer('LOG_ARCHIVE_EXPIRE_INTERVAL_MS', 600000),
     retryMs: integer('LOG_ARCHIVE_RETRY_INTERVAL_MS', 1000),
     port: integer('LOG_ARCHIVE_PORT', 8080, 65535),

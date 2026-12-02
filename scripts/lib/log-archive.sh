@@ -181,7 +181,7 @@ log_archive_generate_env() (
     {
         webmail_env_line LOG_ARCHIVE_KEY "$LOG_ARCHIVE_KEY" &&
         webmail_env_line LOG_ARCHIVE_REQUIRED_SOURCES "$LOG_ARCHIVE_REQUIRED_SOURCES" &&
-        webmail_env_line LOG_ARCHIVE_COLLECT_INTERVAL_MS 1000 &&
+        webmail_env_line LOG_ARCHIVE_COLLECT_INTERVAL_MS 10000 &&
         webmail_env_line LOG_ARCHIVE_MAILCOW_PROJECT mailcowdockerized &&
         webmail_env_line LOG_ARCHIVE_WEBMAIL_PROJECT webmail
     } > "$tmp" || return 1

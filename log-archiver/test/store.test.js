@@ -724,3 +724,164 @@ test('compaction committed member corruption fails recovery instead of silently 
   await assert.rejects(openStore({ root }), { code: 'ARCHIVE_RECOVERY_FAILED' });
   assert.ok(await fs.stat(path.join(root, 'state/pending.json')));
 });
+
+const stateJson = async (root, name) => JSON.parse(await fs.readFile(path.join(root, 'state', name + '.json')));
+const putState = (root, name, value) => fs.writeFile(path.join(root, 'state', name + '.json'), JSON.stringify(value));
+const checkpointHash = ({ transactionId, generations }) => digest(JSON.stringify({
+  version: 1, transactionId,
+  generations: Object.fromEntries(Object.keys(generations).sort().map(name => [name, generations[name]])),
+}));
+const snapshotHashes = ({ catalog, checkpoint }) => ({ catalog: digest(JSON.stringify(catalog)), checkpoint: checkpointHash(checkpoint) });
+
+for (const interrupted of [false, true]) {
+  test(`legacy checkpoint migration (interrupted=${interrupted}) preserves all generations and gaps`, async t => {
+    const { store, root } = await fixture(t);
+    await store.commit({ checkpoints: {
+      z: { offset: 1, closed: true, gaps: [{ start: stamp, end: stamp }] },
+      b: { offset: 2 }, y: { offset: 3, closed: true }, a: { offset: 4 }, x: { offset: 5, closed: true },
+    } });
+    const before = await store.snapshot();
+    await store.close();
+    await putState(root, 'checkpoint', before.checkpoint);
+    await fs.rm(path.join(root, 'state/checkpoint-closed.json'));
+    if (interrupted) {
+      const result = await child(crashInitializer, { ARCHIVE_ROOT: root, CRASH_PARTIAL: 'state/checkpoint.json.tmp' });
+      assert.equal(result.signal, 'SIGKILL', result.output);
+      assert.equal((await stateJson(root, 'checkpoint')).version, 1);
+      assert.equal((await stateJson(root, 'checkpoint-closed')).transactionId, before.transactionId);
+    }
+    const reopened = await openStore({ root });
+    try {
+      assert.deepEqual(snapshotHashes(await reopened.snapshot()), snapshotHashes(before));
+      const open = await stateJson(root, 'checkpoint');
+      const closed = await stateJson(root, 'checkpoint-closed');
+      assert.equal(open.version, 2);
+      assert.equal(open.closedTransactionId, closed.transactionId);
+      assert.deepEqual(Object.keys(open.generations).sort(), ['a', 'b']);
+      assert.deepEqual(Object.keys(closed.generations).sort(), ['x', 'y', 'z']);
+    } finally { await reopened.close(); }
+  });
+}
+
+const writePoints = ['beforePending', 'afterPending', 'appendPartial', 'afterAppendSync', 'afterIndex', 'afterCatalog', 'beforeCheckpoint', 'afterCheckpoint', 'beforePendingRemove', 'afterPendingRemove'];
+const compactPoints = ['compactPartial', 'compactAfterStageSync', 'compactBeforePending', 'compactAfterPending', 'compactAfterReplace', 'compactAfterIndex', 'compactAfterCatalog', 'compactBeforeCheckpoint', 'compactAfterCheckpoint', 'beforePendingRemove', 'afterPendingRemove'];
+const deletePoints = ['deleteAfterPending', 'deleteAfterCatalog', 'deleteAfterUnlink', 'beforePendingRemove', 'afterPendingRemove'];
+for (const [type, points, changesClosed] of [
+  ['write', writePoints, false], ['write', [...writePoints, 'afterClosed'], true],
+  ['compact', compactPoints, false], ['delete', deletePoints, false],
+]) {
+  for (const point of points) {
+    test(`v2 ${type} closed-change=${changesClosed} recovery at ${point} matches state digests`, async t => {
+      const { store, root } = await fixture(t);
+      await store.commit({ records: [row('baseline')], checkpoints: { g: { offset: 1 }, c: { offset: 2, closed: true }, r: { offset: 3, closed: true } } });
+      const before = await store.snapshot();
+      let pending;
+      store.fault = async phase => {
+        if (['afterPending', 'compactAfterPending', 'deleteAfterPending'].includes(phase)) pending = await stateJson(root, 'pending');
+        if (phase === point) throw new Error('synthetic interruption');
+      };
+      const operation = type === 'write' ? store.commit({ records: [row('append'), row('new hour', '2026-10-21T09:00:00Z')], checkpoints: changesClosed ?
+        { g: { offset: 2, closed: true }, c: { offset: 3, closed: true }, r: { offset: 4 }, n: { offset: 1, closed: true } } : { g: { offset: 2 } } }) :
+        type === 'compact' ? store.compact({ now: compactNow }) : store.expire({ now: '2027-10-21T00:00:00Z' });
+      await assert.rejects(operation, /synthetic interruption/);
+      await store.close();
+      const committed = type === 'delete' || ['afterCheckpoint', 'compactAfterCheckpoint', 'beforePendingRemove', 'afterPendingRemove'].includes(point);
+      const expected = !committed ? snapshotHashes(before) : type === 'delete' ?
+        { catalog: pending.afterCatalogDigest, checkpoint: checkpointHash(before.checkpoint) } : pending.afterDigest;
+      // Interrupt the rollback again after the closed file has been restored (or
+      // interrupt any pending recovery just before its marker is removed).
+      if (point === 'afterClosed' || point === 'compactAfterReplace' || point === 'deleteAfterUnlink') {
+        await assert.rejects(openStore({ root, onDelete: () => {}, fault: async p => {
+          if (p === 'beforePendingRemove') throw new Error('second interruption');
+        } }), { code: 'ARCHIVE_RECOVERY_FAILED' });
+      }
+      const reopened = await openStore({ root, onDelete: () => {} });
+      try {
+        assert.deepEqual(snapshotHashes(await reopened.snapshot()), expected);
+        assert.deepEqual(await contents(reopened), type === 'delete' ? [] : type === 'write' && committed ? ['append', 'baseline', 'new hour'] : ['baseline']);
+        for (const entry of (await reopened.snapshot()).catalog.hours) await reopened.readIndex(entry);
+        await assert.rejects(fs.stat(path.join(root, 'state/pending.json')), { code: 'ENOENT' });
+      } finally { await reopened.close(); }
+    });
+  }
+}
+
+for (const committed of [false, true]) {
+  test(`legacy v1 pending recovery before migration (committed=${committed})`, async t => {
+    const { store, root } = await fixture(t);
+    await store.commit({ records: [row('before')], checkpoints: { g: { offset: 1 } } });
+    const before = await store.snapshot();
+    store.fault = async p => { if (p === (committed ? 'afterCheckpoint' : 'afterCatalog')) throw new Error('interruption'); };
+    await assert.rejects(store.commit({ records: [row('after')], checkpoints: { g: { offset: 2, closed: true } } }));
+    const pending = await stateJson(root, 'pending');
+    const afterCheckpoint = { version: 1, transactionId: pending.transactionId, generations: { g: { offset: 2, closed: true } } };
+    const afterCatalog = await readCatalog(root);
+    await store.close();
+    await putState(root, 'checkpoint', committed ? afterCheckpoint : before.checkpoint);
+    await putState(root, 'pending', { version: 1, type: 'write', previousTransactionId: before.transactionId, transactionId: pending.transactionId,
+      beforeCheckpoint: before.checkpoint, afterCheckpoint, beforeCatalog: before.catalog, afterCatalog, changes: pending.changes });
+    const reopened = await openStore({ root });
+    try {
+      assert.deepEqual(snapshotHashes(await reopened.snapshot()), committed ? pending.afterDigest : pending.beforeDigest);
+      assert.equal((await stateJson(root, 'checkpoint')).version, 2);
+    } finally { await reopened.close(); }
+  });
+}
+
+test('split checkpoint without closed file fails recovery', async t => {
+  const { store, root } = await fixture(t);
+  await store.close();
+  await fs.unlink(path.join(root, 'state/checkpoint-closed.json'));
+  await assert.rejects(openStore({ root }), { code: 'ARCHIVE_RECOVERY_FAILED' });
+});
+
+test('unchanged closed checkpoint keeps inode and mtime', async t => {
+  const { store, root } = await fixture(t);
+  await store.commit({ checkpoints: { c: { offset: 1, closed: true } } });
+  const file = path.join(root, 'state/checkpoint-closed.json');
+  const before = await fs.stat(file, { bigint: true });
+  await store.commit({ records: [row('next')], checkpoints: { g: { offset: 2 }, c: { offset: 1, closed: true } } });
+  const after = await fs.stat(file, { bigint: true });
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+});
+
+test('one-line commit at 5000 hours / 1200 closed / 30 open generations meets state byte budget', async t => {
+  const { store, root } = await fixture(t);
+  const checkpoints = Object.fromEntries(Array.from({ length: 1230 }, (_, i) => [`generation-${i}`, { offset: i, closed: i < 1200, fingerprint: 'x'.repeat(800) }]));
+  await store.commit({ records: [row('baseline')], checkpoints });
+  // Synthetic historical catalog metadata: only the current hour is accessed
+  // during this write-budget test.
+  const entry = store.catalog.hours[0];
+  for (let i = 1; i < 5000; i++) {
+    const hour = new Date(Date.parse(entry.hour) - i * 3600000).toISOString();
+    store.catalog.hours.push({ ...entry, hour, fileId: `synthetic-${i}`, file: `data/synthetic-${i}.log.gz`, indexFile: `data/synthetic-${i}.index.json` });
+  }
+  store.catalog.hours.sort((a, b) => a.hour.localeCompare(b.hour));
+  await putState(root, 'catalog', store.catalog);
+  const bytes = {};
+  const original = fs.open;
+  fs.open = async (...args) => {
+    const handle = await original(...args);
+    const filename = path.relative(path.join(root, 'state'), String(args[0]));
+    if (/^[^/]+\.json\.[^/]+\.tmp$/.test(filename)) {
+      const writeFile = handle.writeFile.bind(handle);
+      handle.writeFile = async value => {
+        const name = filename.split('.json.')[0];
+        bytes[name] = (bytes[name] ?? 0) + Buffer.byteLength(value);
+        return writeFile(value);
+      };
+    }
+    return handle;
+  };
+  syncBuiltinESMExports();
+  try {
+    await store.commit({ records: [row('one line')], checkpoints: { 'generation-1200': { offset: 1201, closed: false, fingerprint: 'x'.repeat(800) } } });
+  } finally { fs.open = original; syncBuiltinESMExports(); }
+  assert.equal((await readCatalog(root)).hours.length, 5000);
+  const catalogBytes = (await fs.stat(path.join(root, 'state/catalog.json'))).size;
+  assert.equal(bytes.catalog, catalogBytes);
+  assert.ok(bytes.pending > 0 && bytes.pending <= 200000, JSON.stringify(bytes));
+  assert.ok(Object.values(bytes).reduce((a, b) => a + b, 0) <= catalogBytes + 200000, JSON.stringify(bytes));
+  t.diagnostic(JSON.stringify(bytes));
+});

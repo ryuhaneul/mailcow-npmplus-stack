@@ -221,6 +221,7 @@ echo ""
 
 # --- Mail protocols ---
 echo "[Mail Protocols]"
+check "Dovecot charset alias (block + doveconf)" env MAILCOW_DIR="$MAILCOW_DIR" bash "$SCRIPT_DIR/apply-dovecot-charset-alias.sh" --check
 check "Rspamd normal worker count (file only)" env MAILCOW_DIR="$MAILCOW_DIR" bash "$SCRIPT_DIR/apply-rspamd-worker-normal.sh" --check
 check "Postfix LMTP concurrency 1" env MAILCOW_DIR="$MAILCOW_DIR" bash "$SCRIPT_DIR/apply-postfix-lmtp-concurrency.sh" --check
 check "SMTP (465 SSL)" sh -c "echo 'QUIT' | timeout 10 openssl s_client -connect mail.${DOMAIN}:465 -quiet 2>/dev/null | grep -q '220'"

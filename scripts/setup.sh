@@ -1437,6 +1437,9 @@ else
     warn "apply-dovecot-dedupe.sh failed — check state with: scripts/apply-dovecot-dedupe.sh --check"
 fi
 
+# Decode Korean Outlook messages for Dovecot search and indexing.
+MAILCOW_DIR="$MAILCOW_DIR" bash "$SCRIPT_DIR/apply-dovecot-charset-alias.sh" apply -y
+
 # Persist four Rspamd normal workers; the script reports any required manual restart.
 if MAILCOW_DIR="$MAILCOW_DIR" bash "$SCRIPT_DIR/apply-rspamd-worker-normal.sh" apply -y 2>&1 | tee -a "$LOGFILE"; then
     log "rspamd normal worker config applied (or already present); see restart notice above"

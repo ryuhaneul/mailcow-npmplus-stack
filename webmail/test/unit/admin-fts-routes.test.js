@@ -224,26 +224,13 @@ test('ACL audit runs once per KST day, saves atomically, and guarded GET returns
   assert.equal(await audit.tick(), undefined); assert.equal(reads, 0);
   clock += 60_000;
   const result = await audit.tick();
-  assert.deepEqual(result, { checkedAt: new Date(clock).toISOString(), complete: true, aclPairs: 1, dictPairs: 1, missingFromDict: [], missingCount: 0, extraInDict: 0 });
+  assert.deepEqual(result, { checkedAt: new Date(clock).toISOString(), complete: true, aclPairs: 1, dictPairs: 1, missingFromDict: [], missingCount: 0, extraInDict: 0, inactiveOwners: [] });
   await Promise.all([audit.tick(), audit.tick()]);
   await createAclAudit(options).tick();
   assert.equal(reads, 1);
   assert.deepEqual(await audit.read(), result);
   assert.deepEqual(await readdir(stateDir), ['state.json']);
   assert.equal((await fs.stat(path)).mode & 0o777, 0o600);
-  clock += 86400000;
-  const warnings = [];
-  const failed = createAclAudit({ ...options, logger: { warn: warning => warnings.push(warning) },
-    aclFolders: { ...folders, sharedPairs: async () => [] },
-    fs: { ...fs, rename: async () => { throw new Error('synthetic failure'); } } });
-  assert.equal(usableAclAudit(await failed.read(), clock), true);
-  const mismatch = await failed.tick();
-  assert.equal(mismatch.missingCount, 1);
-  assert.deepEqual(await failed.read(), mismatch);
-  assert.equal(usableAclAudit(await failed.read(), clock), false);
-  assert.deepEqual(warnings, [{ code: 'ACL_AUDIT_SAVE_FAILED' }]);
-  assert.deepEqual(await createAclAudit(options).read(), result);
-  assert.deepEqual(await readdir(stateDir), ['state.json']);
   const app = Fastify({ logger: false });
   t.after(() => app.close());
   installErrors(app);
@@ -265,4 +252,21 @@ test('ACL audit runs once per KST day, saves atomically, and guarded GET returns
   const damaged = await app.inject({ url: '/api/admin/acl-audit', headers });
   assert.equal(damaged.statusCode, 200);
   assert.equal(damaged.json(), null);
+  await writeFile(path, JSON.stringify(result));
+  clock += 86400000;
+  const warnings = [];
+  const failed = createAclAudit({ ...options, logger: { warn: warning => warnings.push(warning) },
+    aclFolders: { ...folders, async readOwned() {
+      await assert.rejects(fs.stat(path), { code: 'ENOENT' });
+      return folders.readOwned();
+    }, sharedPairs: async () => [] },
+    fs: { ...fs, rename: async () => { throw new Error('synthetic failure'); } } });
+  assert.equal(usableAclAudit(await failed.read(), clock), true);
+  const mismatch = await failed.tick();
+  assert.equal(mismatch.missingCount, 1);
+  assert.deepEqual(await failed.read(), mismatch);
+  assert.equal(usableAclAudit(await failed.read(), clock), false);
+  assert.deepEqual(warnings, [{ code: 'ACL_AUDIT_SAVE_FAILED' }]);
+  assert.equal(await createAclAudit(options).read(), null);
+  assert.deepEqual(await readdir(stateDir), []);
 });

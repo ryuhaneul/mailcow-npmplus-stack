@@ -212,7 +212,8 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
     let candidates = allShares ? [...activeByOwner.keys()] : groups;
     if (includeShares && allShares && aclFolders.enabled && aclFolders.sharedPairs && aclAudit) {
       try {
-        if (usableAclAudit(await aclAudit.read())) {
+        const evidence = await aclAudit.read();
+        if (usableAclAudit(evidence) && !evidence.inactiveOwners.some(owner => [1, 2, '1', '2'].includes(activeByOwner.get(owner)))) {
           const pairs = await aclFolders.sharedPairs(addr);
           if (pairs.length) candidates = pairs.filter(([grantee]) => [addr, ...additionalShareAddresses].includes(normalize(grantee)))
             .map(([, owner]) => normalize(owner)).filter(owner => activeByOwner.has(owner));

@@ -653,7 +653,7 @@ for (const { options, digest, aclReads, counts } of snapshotCases) test(`snapsho
   assert.equal(writes(f).length, 0);
 });
 
-const goodAudit = () => ({ checkedAt: new Date().toISOString(), complete: true, aclPairs: 1, dictPairs: 1, missingFromDict: [], missingCount: 0, extraInDict: 0 });
+const goodAudit = () => ({ checkedAt: new Date().toISOString(), complete: true, aclPairs: 1, dictPairs: 1, missingFromDict: [], missingCount: 0, extraInDict: 0, inactiveOwners: [] });
 test('dictionary: preview reads only the target and existing granting owners; unrelated creation does not conflict', async t => {
   const f = await fixture(t, false), calls = [];
   f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
@@ -761,6 +761,7 @@ for (const active of [0, '0']) test(`dictionary audit skips inactive owners and 
   const result = await audit.tick();
   assert.equal(result.complete, true);
   assert.equal(result.missingCount, 0);
+  assert.deepEqual(result.inactiveOwners, [secondInactive, other].sort());
   assert.deepEqual(f.aclCalls.sort(), [user, team].sort());
   const full = await preview(f);
   f.aclAudit.read = async () => ({ ...result, checkedAt: new Date().toISOString() });
@@ -770,4 +771,15 @@ for (const active of [0, '0']) test(`dictionary audit skips inactive owners and 
   const warning = value => value.warnings.find(row => row.code === 'SHARES_INACTIVE_SKIPPED');
   assert.deepEqual(warning(narrowed), warning(full));
   assert.deepEqual(warning(narrowed).addresses, [secondInactive, other].sort());
+});
+
+for (const active of [1, '2']) test(`dictionary audit falls back when previously inactive owner becomes active: ${active}`, async t => {
+  const f = await fixture(t, false);
+  f.aclAudit.read = async () => ({ ...goodAudit(), inactiveOwners: [other] });
+  f.aclFolders.sharedPairs = async () => [[user, team]];
+  f.boxes.find(box => box.username === other).active = active;
+  f.acl.set(other, [{ user: other, id: user, mailbox: 'Sent', rights: ['read'] }]);
+  const result = await preview(f);
+  assert.deepEqual(f.aclCalls.sort(), [user, team, other].sort());
+  assert.ok(result.refs.shares.some(row => row.owner === other));
 });

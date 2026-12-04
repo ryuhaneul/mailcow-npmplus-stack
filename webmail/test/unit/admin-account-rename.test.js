@@ -371,7 +371,7 @@ test('netlimit rename: stale flag preview refuses the rename', async t => {
 for (const matching of [false, true]) test(`rename detects late old-address grant with audit matching=${matching}`, async t => {
   const f = await fixture(t, false);
   f.aclAudit.read = async () => ({ checkedAt: new Date().toISOString(), complete: true, aclPairs: 1, dictPairs: 1,
-    missingFromDict: matching ? [] : [[old, other]], missingCount: matching ? 0 : 1, extraInDict: 0 });
+    missingFromDict: matching ? [] : [[old, other]], missingCount: matching ? 0 : 1, extraInDict: 0, inactiveOwners: [] });
   f.aclFolders.sharedPairs = async () => [[team, other], ...(matching && f.acl.has(other) ? [[old, other]] : [])];
   const initial = await preview(f);
   f.options.onCall = ({ path }) => {

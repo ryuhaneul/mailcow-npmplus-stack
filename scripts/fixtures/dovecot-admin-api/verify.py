@@ -20,6 +20,9 @@ with tempfile.TemporaryDirectory(prefix='run-', dir=fixture) as temporary:
     docker.write_text('''#!/usr/bin/env python3
 import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE_ROOT'])
+if sys.argv[1:] == ['compose', 'exec', '-T', 'dovecot-mailcow', 'doveconf', '-h', 'plugin/acl_shared_dict']:
+    print(os.environ.get('LIVE_SHARED_DICT', 'file:/var/vmail/shared-mailboxes.db'))
+    sys.exit(0)
 assert sys.argv[1:] == ['compose', 'exec', '-T', 'dovecot-mailcow', 'doveadm', 'reload']
 with (root / 'calls').open('a') as log: log.write('reload\\n')
 # Simulate a diagnostic containing the secret, including on the failure path.
@@ -85,11 +88,12 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
     end = b'# END mailstack-admin doveadm\n'
     separator = b'# mailstack-admin doveadm: added EOF newline\n'
     allowlist = b'search,expunge,quota get,quota recalc,mailbox list,acl get'
+    current_allowlist = allowlist + b',dict iter'
     listener = b'service doveadm {\n  inet_listener http {\n    port = 12346\n  }\n}\n'
     tail = (
         b'# Restrict only IP (TCP/HTTP) doveadm clients; unix-socket clients (replicator) keep the default.\n'
         b'# remote 0.0.0.0/0 would equal a global setting (Dovecot 2.3 ignores 0-bit masks), so use two /1 halves per family.\n'
-        + b''.join(b'remote ' + remote + b' {\n  doveadm_allowed_commands = ' + allowlist + b'\n}\n'
+        + b''.join(b'remote ' + remote + b' {\n  doveadm_allowed_commands = ' + current_allowlist + b'\n}\n'
                    for remote in (b'0.0.0.0/1', b'128.0.0.0/1', b'::/1', b'8000::/1'))
         + listener
     )
@@ -100,6 +104,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
     assert conf.stat().st_mode & 0o777 == 0o600, 'apply must protect an existing 644 file'
     assert conf.read_bytes() == block, 'empty extra.conf must match the IP-only block byte for byte'
     run('--check')
+    run('--check', ok=False, LIVE_SHARED_DICT='file:/different')
     conf.chmod(0o644)
     insecure = conf.stat()
     insecure_metadata = metadata()
@@ -143,7 +148,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
     assert applied.startswith(original + b'\n')
     assert applied.count(b'# BEGIN mailstack-admin doveadm ') == 1
     assert applied.count(b'doveadm_api_key = ' + key.encode() + b'\n') == 1
-    assert b'doveadm_allowed_commands = search,expunge,quota get,quota recalc,mailbox list,acl get\n' in applied
+    assert b'doveadm_allowed_commands = search,expunge,quota get,quota recalc,mailbox list,acl get,dict iter\n' in applied
     assert b'service doveadm {\n  inet_listener http {\n    port = 12346\n  }\n}\n' in applied
     stat = conf.stat()
     backups = list(conf.parent.glob('extra.conf.bak.*'))
@@ -188,11 +193,13 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
 
     # Upgrade every supported managed block, then shrink only the five nightly commands.
     nightly_commands = b'index,mailbox status,user,fts-flatcurve stats,mailbox metadata get'
-    nightly_applied = applied.replace(allowlist + b'\n', allowlist + b',' + nightly_commands + b'\n')
+    nightly_applied = applied.replace(current_allowlist + b'\n', current_allowlist + b',' + nightly_commands + b'\n')
     global_blocks = [original + b'\n' + begin + separator + b'doveadm_api_key = ' + key.encode()
                      + b'\ndoveadm_allowed_commands = ' + commands + b'\n' + listener + end
                      for commands in (allowlist.replace(b',acl get', b''), allowlist)]
-    for previous in [applied, *global_blocks]:
+    old_applied = applied.replace(b',dict iter', b'')
+    old_nightly = nightly_applied.replace(b',dict iter', b'')
+    for previous in [applied, old_applied, old_nightly, *global_blocks]:
         conf.write_bytes(previous)
         protected = metadata()
         calls_before = (root / 'calls').read_bytes()
@@ -201,7 +208,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
         assert (root / 'calls').read_bytes() == calls_before
         run(MAIL_FTS_NIGHTLY_ENABLE='true')
         assert conf.read_bytes() == nightly_applied
-        assert nightly_applied.count(allowlist + b',' + nightly_commands + b'\n') == 4
+        assert nightly_applied.count(current_allowlist + b',' + nightly_commands + b'\n') == 4
         # /1 remote scopes remain byte-exact; no global allowlist restricts replicator.
         assert not any(line.startswith(b'doveadm_allowed_commands') for line in nightly_applied.splitlines())
         protected = metadata()
@@ -215,7 +222,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
         run(ok=False, FAIL_RELOAD='1', RESTORE_WITH_KEY='1')
         assert conf.read_bytes() == nightly_applied
         run()
-        assert conf.read_bytes() == applied, 'disable must restore only the six-command IP block'
+        assert conf.read_bytes() == applied, 'disable must restore only the seven-command IP block'
         run('--check')
         run('--revert')
         assert conf.read_bytes() == original
@@ -258,7 +265,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
         assert (restored.st_mode, restored.st_uid, restored.st_gid, restored.st_ino) == (st.st_mode, st.st_uid, st.st_gid, st.st_ino)
 
     # Unknown block changes still fail closed without writing or reload.
-    unknown = applied.replace(b',acl get\n', b',acl set\n')
+    unknown = applied.replace(b',acl get,dict iter\n', b',acl set,dict iter\n')
     conf.write_bytes(unknown)
     calls_before = (root / 'calls').read_bytes()
     for mode in ('apply', '--check', '--revert'):
@@ -320,6 +327,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
     envfile.write_text(f'DOMAIN=example.com\nMAILCOW_DIR={conf.parents[3]}\n')
     conf.write_bytes(original)
     code = '''source "$1/scripts/lib/webmail-env.sh"
+webmail_auth_policy_addresses() { printf "%s\\n" "$WEBMAIL_ADMIN_DB_IPV4" "$WEBMAIL_NETWORK.249" "$WEBMAIL_RELAY_IPV4" "$WEBMAIL_NETWORK.248"; }
 MAIL_FTS_NIGHTLY_ENABLE=true
 MAIL_FTS_NIGHTLY_START=22:00
 MAIL_FTS_NIGHTLY_END=23:00

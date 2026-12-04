@@ -162,3 +162,21 @@ test('mailboxStatus exit 68 excludes nonexistent folders; other errors and comma
   await assert.rejects(f.client.specialUse(user, mailbox), { code: 'DOVEADM_REJECTED' });
   await assert.rejects(f.client.call('aclGet', { user, mailbox }), { code: 'MAILBOX_NOT_FOUND' });
 });
+
+test('dictIter constructs a fixed dictionary prefix and rejects unsafe arguments or returned owner keys', async t => {
+  const f = await fixture(t);
+  const prefix = `shared/shared-boxes/user/${user}/`;
+  f.state.value = [{ key: prefix + 'team@example.test', value: '1' }];
+  assert.deepEqual(await f.client.call('dictIter', { user }), ['team@example.test']);
+  assert.deepEqual(f.requests, [{ command: 'dictIter', args: { user, dictUri: 'file:/var/vmail/shared-mailboxes.db', prefix } }]);
+  for (const args of [{ user, prefix: 'shared/' }, { user, dictUri: 'file:/other' }, { user: 'shared/' }, { user: 'a/b@example.test' }, { user: '*@example.test' }]) {
+    await assert.rejects(f.client.call('dictIter', args), { code: 'INVALID_INPUT' });
+  }
+  assert.equal(f.requests.length, 1);
+  for (const key of ['team@example.test', prefix + 'not-address', prefix + 'a/b@example.test', prefix + '*@example.test', prefix + 'team@example.test\n', null]) {
+    f.state.value = [{ key, value: '1' }];
+    await assert.rejects(f.client.call('dictIter', { user }), { code: 'DOVEADM_REJECTED' });
+  }
+  f.state.value = [];
+  assert.deepEqual(await f.client.call('dictIter', { user }), []);
+});

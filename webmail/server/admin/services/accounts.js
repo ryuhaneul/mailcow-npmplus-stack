@@ -207,8 +207,16 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
     allShares = false, aclSnapshot, ownerSnapshot, skipOwnShares = false, includeOwnShare = false, includeShares = true,
   } = {}) {
     const groups = groupMailboxAddresses(filters), warnings = [], shares = new Map();
-    const owners = includeShares ? [...new Set([...(allShares ? boxes.map(box => normalize(box.username)) : groups), addr])] : [];
     const activeByOwner = new Map(boxes.map(box => [normalize(box.username), box.active]));
+    let candidates = allShares ? [...activeByOwner.keys()] : groups;
+    if (includeShares && allShares && aclFolders.enabled && aclFolders.sharedOwners) {
+      try {
+        candidates = (await aclFolders.sharedOwners(addr)).map(normalize).filter(owner => activeByOwner.has(owner));
+      } catch {
+        console.warn('Shared dictionary lookup failed; scanning all mailbox ACLs.');
+      }
+    }
+    const owners = includeShares ? [...new Set([...candidates, addr])] : [];
     const skipped = [];
     let ownAcl;
     let cursor = 0, sharesPartial = false;

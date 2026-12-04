@@ -87,6 +87,9 @@ nightly_tail = tail.replace(
     b',acl get\n',
     b',acl get,index,mailbox status,user,fts-flatcurve stats,mailbox metadata get\n',
 )
+previous_tail, previous_nightly_tail = tail, nightly_tail
+tail = tail.replace(b',acl get\n', b',acl get,dict iter\n')
+nightly_tail = nightly_tail.replace(b',acl get,', b',acl get,dict iter,')
 lines = data.splitlines(keepends=True)
 clean = []
 managed = False
@@ -111,7 +114,7 @@ while i < len(lines):
         if added_newline:
             content = content[len(separator):]
         # Accept both previous global allowlists for upgrade and byte-exact revert.
-        allowed_tails = (tail, nightly_tail, legacy_tail, legacy_tail.replace(b',acl get\n', b'\n'))
+        allowed_tails = (tail, nightly_tail, previous_tail, previous_nightly_tail, legacy_tail, legacy_tail.replace(b',acl get\n', b'\n'))
         if not any(re.fullmatch(rb'doveadm_api_key = [A-Za-z0-9_+/=.-]+\n' + re.escape(allowed_tail), content) for allowed_tail in allowed_tails):
             sys.exit('managed API block differs; refusing to remove unknown content')
         owned_separator = added_newline
@@ -158,6 +161,8 @@ restore_extra_conf() {
 if cmp -s "$WORK/original" "$WORK/next"; then
     if [ "$MODE" = check ]; then
         [ "$(stat -c '%a:%u:%g' "$EXTRA_CONF")" = 600:0:0 ] || die "extra.conf permissions/owner differ; update required"
+        shared_dict=$(cd "$MAILCOW_DIR" && docker compose exec -T dovecot-mailcow doveconf -h plugin/acl_shared_dict 2>/dev/null) || die "cannot verify Dovecot shared dictionary"
+        [ "$shared_dict" = 'file:/var/vmail/shared-mailboxes.db' ] || die "Dovecot shared dictionary differs from expected path"
     elif [ "$MODE" = apply ]; then
         protect_extra_conf
     fi

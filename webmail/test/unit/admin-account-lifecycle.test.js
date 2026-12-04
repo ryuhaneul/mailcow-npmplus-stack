@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createAclFolders } from '../../server/admin/acl-folders.js';
 import { createAccountsService } from '../../server/admin/services/accounts.js';
 import { createSendersService } from '../../server/admin/services/senders.js';
 import { createTeamsService } from '../../server/admin/services/teams.js';
@@ -647,5 +648,40 @@ for (const { options, digest, aclReads, counts } of snapshotCases) test(`snapsho
   for (const row of f.calls.filter(row => row.method === 'GET')) actual[row.path] = (actual[row.path] ?? 0) + 1;
   assert.deepEqual(actual, counts);
   assert.equal(f.aclCalls.length, aclReads);
+  assert.equal(writes(f).length, 0);
+});
+
+test('dictionary: preview reads only the target and existing granting owners; unrelated creation does not conflict', async t => {
+  const f = await fixture(t, false), calls = [];
+  f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
+  const doveadm = { async call(command, args) {
+    if (command === 'dictIter') return [...(f.acl.get(team)?.length ? [team] : []), 'missing@example.com'];
+    if (command === 'mailboxList') return [{ mailbox: 'INBOX' }];
+    assert.equal(command, 'aclGet'); calls.push(args.user);
+    return (f.acl.get(args.user) ?? []).map(row => ({ id: `user=${row.id}`, global: '', rights: row.rights.join(' ') }));
+  } };
+  Object.assign(f.aclFolders, createAclFolders({ doveadm, config: { doveadmUrl: 'http://dovecot:12346', doveadmKey: 'synthetic' }, dockerapi: f.dockerapi }));
+  const initial = await preview(f);
+  assert.deepEqual(calls.sort(), [team, user].sort());
+  assert.equal(initial.refs.shares.length, 1);
+  f.boxes.push(makeBox('new@example.com'));
+  assert.equal((await remove(f, confirmed(initial.etag))).result, 'ok');
+  assert.ok(f.boxes.some(row => row.username === 'new@example.com'));
+  assert.ok(calls.every(owner => [team, user].includes(owner)));
+});
+
+test('dictionary: failed lookup falls back to ACL reads for every mailbox', async t => {
+  const f = await fixture(t, false);
+  f.aclFolders.sharedOwners = async () => { throw new AppError(503, 'DOVEADM_UNAVAILABLE', secret); };
+  await preview(f);
+  assert.deepEqual(f.aclCalls.sort(), [user, team, other].sort());
+});
+
+test('dictionary: a new grant between preview and delete causes CHANGED_ELSEWHERE', async t => {
+  const f = await fixture(t, false);
+  f.aclFolders.sharedOwners = async addr => [...f.acl].filter(([, rows]) => rows.some(row => row.id === addr)).map(([owner]) => owner);
+  const initial = await preview(f);
+  f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
+  await assert.rejects(remove(f, confirmed(initial.etag)), { statusCode: 409, code: 'CHANGED_ELSEWHERE' });
   assert.equal(writes(f).length, 0);
 });

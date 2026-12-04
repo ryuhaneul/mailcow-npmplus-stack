@@ -1,8 +1,9 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { AppError } from '../errors.js';
+import { addressPattern } from './sieve-team.js';
 
-const timeouts = Object.freeze({ search: 60_000, expunge: 600_000, quotaGet: 120_000, quotaRecalc: 120_000, mailboxList: 60_000, aclGet: 60_000 });
+const timeouts = Object.freeze({ search: 60_000, expunge: 600_000, quotaGet: 120_000, quotaRecalc: 120_000, mailboxList: 60_000, aclGet: 60_000, dictIter: 60_000 });
 const ftsTimeouts = Object.freeze({ index: 600_000, mailboxStatus: 60_000, user: 60_000, ftsFlatcurveStats: 60_000, mailboxMetadataGet: 60_000 });
 const rejected = () => new AppError(502, 'DOVEADM_REJECTED', 'doveadm이 요청을 거절했어요.');
 // Dovecot doveadm-mail.c iterates multiple users when user contains '*' or '?'.
@@ -14,6 +15,17 @@ export function createDoveadm({ config }) {
     if (!args || !isMailboxAddress(args.user) || Object.keys(args).some(key => !['user', ...(['search', 'expunge'].includes(command) ? ['query'] : command === 'aclGet' ? ['mailbox'] : [])].includes(key)) ||
       (['search', 'expunge'].includes(command) && (!Array.isArray(args.query) || args.query.some(item => typeof item !== 'string'))) ||
       (command === 'aclGet' && (typeof args.mailbox !== 'string' || !args.mailbox.trim() || args.mailbox.length > 1000))) throw new AppError(422, 'INVALID_INPUT', '메일함과 검색 조건을 확인해 주세요.');
+    if (command === 'dictIter') {
+      if (args.user.length > 254 || !addressPattern.test(args.user)) throw invalid();
+      const prefix = `shared/shared-boxes/user/${args.user}/`;
+      const rows = await request(command, { user: args.user, dictUri: 'file:/var/vmail/shared-mailboxes.db', prefix }, timeouts[command]);
+      return rows.map(row => {
+        if (typeof row?.key !== 'string' || !row.key.startsWith(prefix)) throw rejected();
+        const owner = row.key.slice(prefix.length);
+        if (!isMailboxAddress(owner) || owner.length > 254 || !addressPattern.test(owner)) throw rejected();
+        return owner;
+      });
+    }
     return request(command, args, timeouts[command]);
   }
   async function request(command, args, timeout) {

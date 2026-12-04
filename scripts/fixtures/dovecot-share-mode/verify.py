@@ -26,6 +26,8 @@ if args[4:] == ['doveconf', '-h', 'mail_cache_unaccessed_field_drop']:
     print('3650 days')
 elif args[4:] == ['doveconf', '-h', 'mailbox_list_index']:
     print('no')
+elif args[4:] == ['doveconf', '-h', 'plugin/acl_shared_dict']:
+    print('file:/var/vmail/shared-mailboxes.db')
 elif args[4:] == ['doveconf', '-n']:
     if os.environ.get('FAIL_CONFIG'): sys.exit(1)
     print((root / 'mailcow/data/conf/dovecot/extra.conf').read_text() if (root / 'mailcow/data/conf/dovecot/extra.conf').exists() else '')
@@ -178,6 +180,7 @@ sys.exit(subprocess.call([{real_stat!r}] + args))
     (conf.parents[3] / 'mailcow.conf').write_text('DBNAME=mailcow\nIPV4_NETWORK=192.0.2\nMAILCOW_HOSTNAME=mail.example.com\n')
     envfile.write_text(f'DOMAIN=example.com\nMAILCOW_DIR={conf.parents[3]}\n')
     code = '''source "$1/scripts/lib/webmail-env.sh"
+webmail_auth_policy_addresses() { printf "%s\\n" "$WEBMAIL_ADMIN_DB_IPV4" "$WEBMAIL_NETWORK.249" "$WEBMAIL_RELAY_IPV4" "$WEBMAIL_NETWORK.248"; }
 MAIL_SHARE_WHOLE_MAILBOX=true
 webmail_load_config "$2/.env" "$2/mailcow"
 [ "$MAIL_SHARE_WHOLE_MAILBOX" = false ]

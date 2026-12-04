@@ -1,3 +1,4 @@
+import { usableAclAudit } from '../acl-audit.js';
 import { tokens as retirementTokens } from '../../sieve/import-syntax.js';
 import { emptyRetirementState, retirementVersion } from '../../security/retirement-store.js';
 import { retirementRedirects } from '../../sieve/redirect-targets.js';
@@ -51,7 +52,7 @@ function snapshot(row) {
 }
 const kindOf = (row, groups) => groups.has(normalize(row.username)) ? 'team' : Number(row.quota) === 3 * GB ? 'admin' : 'personal';
 const summary = (row, groups) => ({ ...snapshot(row), kind: kindOf(row, groups), usedBytes: Number(row.quota_used ?? 0), messages: Number(row.messages ?? 0) });
-export function createAccountsService({ mailcow, dockerapi, audit, lock, history, teams, otp, shares: shareService, retirement = null, protocolNetlimit = createProtocolNetlimitStore(), aclFolders = {
+export function createAccountsService({ mailcow, dockerapi, audit, lock, history, teams, otp, shares: shareService, retirement = null, protocolNetlimit = createProtocolNetlimitStore(), aclAudit = null, aclFolders = {
   enabled: false,
   readOwned: async owner => (await dockerapi.getAcl(owner)).filter(row => normalize(row.user) === owner && row.mailbox === 'INBOX'),
   assertExist: async () => {},
@@ -204,19 +205,24 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
     }) };
   }
   async function collectReferences(addr, row, boxes, aliases, filters, syncjobs, {
-    allShares = false, aclSnapshot, ownerSnapshot, skipOwnShares = false, includeOwnShare = false, includeShares = true,
+    allShares = false, aclSnapshot, ownerSnapshot, skipOwnShares = false, includeOwnShare = false, includeShares = true, additionalShareAddresses = [], verifyOwners = [],
   } = {}) {
     const groups = groupMailboxAddresses(filters), warnings = [], shares = new Map();
     const activeByOwner = new Map(boxes.map(box => [normalize(box.username), box.active]));
     let candidates = allShares ? [...activeByOwner.keys()] : groups;
-    if (includeShares && allShares && aclFolders.enabled && aclFolders.sharedOwners) {
+    if (includeShares && allShares && aclFolders.enabled && aclFolders.sharedPairs && aclAudit) {
       try {
-        candidates = (await aclFolders.sharedOwners(addr)).map(normalize).filter(owner => activeByOwner.has(owner));
+        if (usableAclAudit(await aclAudit.read())) {
+          const pairs = await aclFolders.sharedPairs(addr);
+          if (pairs.length) candidates = pairs.filter(([grantee]) => [addr, ...additionalShareAddresses].includes(normalize(grantee)))
+            .map(([, owner]) => normalize(owner)).filter(owner => activeByOwner.has(owner));
+        }
       } catch {
         console.warn('Shared dictionary lookup failed; scanning all mailbox ACLs.');
       }
     }
     const owners = includeShares ? [...new Set([...candidates, addr])] : [];
+    for (const owner of verifyOwners) if (activeByOwner.has(owner)) ownerSnapshot?.set(owner, Number(activeByOwner.get(owner)));
     const skipped = [];
     let ownAcl;
     let cursor = 0, sharesPartial = false;
@@ -292,13 +298,13 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
     return { ...summary(row, groups), retirement: { ...retirementDto(await retirementState(addr), Number(row.active)), forwarding: forwarding.every(row => row.inspected) ? [...new Set(forwarding.flatMap(row => row.targets))].sort() : null },
       ...netFields(net), appPasswordCount: appPasswords.length, etag: etag(editState(state, protocolNetlimitState(net))), refsState: 'deferred', warnings: [] };
   }
-  async function detail(session, rawAddress, { allShares = false, aclSnapshot, ownerSnapshot, skipOwnShares = false, includeProtocolNetlimit = true, includeShares = true, readSnapshot = {} } = {}) {
+  async function detail(session, rawAddress, { allShares = false, aclSnapshot, ownerSnapshot, skipOwnShares = false, includeProtocolNetlimit = true, includeShares = true, additionalShareAddresses = [], verifyOwners = [], readSnapshot = {} } = {}) {
     const addr = address(rawAddress), row = readSnapshot.row ?? await box(session, addr);
     const [boxes, aliases, filters, appPasswords, syncjobs] = await Promise.all([
       readSnapshot.boxes ?? rows(session, 'mailbox/all'), readSnapshot.aliases ?? rows(session, 'alias/all'), readSnapshot.filters ?? rows(session, 'filters/all'),
       rows(session, `app-passwd/all/${encodeURIComponent(addr)}`), readSnapshot.jobs ?? rows(session, 'syncjobs/all/no_log'),
     ]);
-    const related = await collectReferences(addr, row, boxes, aliases, filters, syncjobs, { allShares, aclSnapshot, ownerSnapshot, skipOwnShares, includeShares });
+    const related = await collectReferences(addr, row, boxes, aliases, filters, syncjobs, { allShares, aclSnapshot, ownerSnapshot, skipOwnShares, includeShares, additionalShareAddresses, verifyOwners });
     const groups = groupMailboxAddresses(filters);
     const state = snapshot(row), net = includeProtocolNetlimit ? await protocolNetlimit.read(addr) : null;
     const forwarding = inspectForwarding(filters, addr);
@@ -555,8 +561,9 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
       const steps = [], cleaned = { aliases: [], teams: [], senders: [], shares: [], syncjobs: [] };
       const expectedAccount = structuredClone(plan.account);
       const skipOwnShares = cleanShares && plan.account.active === 0;
-      const verifyShareOwners = owners => assertUnchanged(etag(plan.state.versions.shareOwners.filter(([owner]) => owners.has(owner)).map(([owner, active]) =>
-        [owner, owner === addr ? expectedAccount.active : active])), ownerVersions(owners));
+      const plannedOwners = plan.state.versions?.shareOwners ?? [];
+      const verifyShareOwners = owners => assertUnchanged(etag(plannedOwners.map(([owner, active]) =>
+        [owner, owner === addr ? expectedAccount.active : active])), ownerVersions(new Map(plannedOwners.filter(([owner]) => owners.has(owner)).map(([owner]) => [owner, owners.get(owner)]))));
       let lostSession, stage, touched = false;
       const entry = { actor, ip, action: mode === 'delete' ? 'mailbox.delete' : 'mailbox.leave', target: addr,
         kind: mode === 'delete' ? 'irreversible' : 'config', revertible: false, before: { account: plan.account, refs: plan.refs }, after: { ...(mode === 'delete' ? {} : { active: 2, ...(Object.hasOwn(data, 'forwardTo') ? { forwardTo } : {}), cleanRefs, cleanShares, receiveBlocked: data.receiveBlocked ?? false }), ...(skipOwnShares ? { ownSharesUnchecked: true } : {}) } };
@@ -650,7 +657,7 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
             stage = 'mailbox';
             await lock.run(addr, async () => {
               const checkedOwners = new Map();
-              const current = await detail(session, addr, { allShares: true, includeProtocolNetlimit: false, ownerSnapshot: checkedOwners });
+              const current = await detail(session, addr, { allShares: true, includeProtocolNetlimit: false, ownerSnapshot: checkedOwners, verifyOwners: plannedOwners.map(([owner]) => owner) });
               verifyShareOwners(checkedOwners);
               if (current.warnings.some(warning => warning.code === 'SHARES_PARTIAL')) throw new AppError(502, 'SHARES_UNAVAILABLE', '공유를 모두 확인하지 못해 삭제를 멈췄어요.');
               if (Object.values(current.refs).some(refs => refs.length)) throw new AppError(409, 'REFERENCES_REMAIN', '연결이 남아 있어 메일함을 지우지 않았어요. 다시 미리보기를 확인해 주세요.');
@@ -676,7 +683,7 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
           if (mode === 'disable' && cleanShares) {
             stage = 'shares';
             const checkedOwners = new Map();
-            const current = await detail(session, addr, { allShares: true, includeProtocolNetlimit: false, ownerSnapshot: checkedOwners, skipOwnShares });
+            const current = await detail(session, addr, { allShares: true, includeProtocolNetlimit: false, ownerSnapshot: checkedOwners, skipOwnShares, verifyOwners: plannedOwners.map(([owner]) => owner) });
             verifyShareOwners(checkedOwners);
             if (current.warnings.some(warning => warning.code === 'SHARES_PARTIAL') || current.refs.shares.length) throw verifyFailed();
           }
@@ -950,7 +957,7 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
     const aliasRows = aliases.filter(item => targets(item.goto).includes(old)).sort((a, b) => normalize(a.address).localeCompare(normalize(b.address)));
     const senderRows = boxes.filter(item => normalize(item.username) === old || targets(item.sender_acl).includes(old)).sort((a, b) => normalize(a.username).localeCompare(normalize(b.username)));
     const syncRows = jobs.filter(item => normalize(item.user2) === old).sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    const aclByOwner = new Map(), ownerSnapshot = new Map(), info = await detail(session, old, { allShares: true, includeProtocolNetlimit: false, aclSnapshot: aclByOwner, ownerSnapshot });
+    const aclByOwner = new Map(), ownerSnapshot = new Map(), info = await detail(session, old, { allShares: true, includeProtocolNetlimit: false, aclSnapshot: aclByOwner, ownerSnapshot, additionalShareAddresses: [next] });
     if (info.warnings.some(warning => warning.code === 'SHARES_PARTIAL')) throw new AppError(502, 'SHARES_UNAVAILABLE', '공유를 모두 확인하지 못했어요. 다시 시도해 주세요.');
     const shares = relatedShares(aclByOwner, old).map(row => ({ owner: row.owner, grantee: row.id, mailbox: row.mailbox, rights: [...row.rights] }));
     for (const share of shares) {
@@ -1118,10 +1125,18 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
             try { if (renameMember(filter.script_data, old, next).changed) throw verifyFailed(); }
             catch (error) { if (error instanceof Refused) throw verifyFailed(); throw error; }
           }
-          const checkedAcl = new Map(), checkedOwners = new Map(), info = await detail(session, next, { allShares: true, includeProtocolNetlimit: false, aclSnapshot: checkedAcl, ownerSnapshot: checkedOwners });
-          assertUnchanged(etag(ownerVersions(new Map(plan.state.shareOwners.map(([owner, active]) => [owner === old ? next : owner, active]).filter(([owner]) => checkedOwners.has(owner))))), ownerVersions(checkedOwners));
+          const expectedOwners = new Map(plan.state.shareOwners.map(([owner, active]) => [owner === old ? next : owner, active]));
+          const checkedAcl = new Map(), checkedOwners = new Map(), info = await detail(session, next, { allShares: true, includeProtocolNetlimit: false, aclSnapshot: checkedAcl, ownerSnapshot: checkedOwners, additionalShareAddresses: [old], verifyOwners: [...expectedOwners.keys()] });
+          assertUnchanged(etag(ownerVersions(expectedOwners)), ownerVersions(new Map([...checkedOwners].filter(([owner]) => expectedOwners.has(owner)))));
           if (info.warnings.some(warning => warning.code === 'SHARES_PARTIAL') || [...checkedAcl.values()].some(acl => acl.some(item => normalize(item.id) === old))) throw verifyFailed();
           for (const share of plan.changes.shares) if (!checkedAcl.get(share.newOwner)?.some(item => item.mailbox === share.mailbox && normalize(item.id) === share.newGrantee && aclReadOnly(item))) throw verifyFailed();
+          const expectedShares = new Map();
+          for (const share of [...relatedShares(plan.aclByOwner, old), ...relatedShares(plan.aclByOwner, next)]) {
+            const owner = share.owner === old ? next : share.owner, grantee = share.id === old ? next : share.id;
+            expectedShares.set(`${owner} ${grantee} ${share.mailbox}`, { owner, grantee, mailbox: share.mailbox, rights: [...share.rights].sort() });
+          }
+          const actualShares = relatedShares(checkedAcl, next).map(share => ({ owner: share.owner, grantee: share.id, mailbox: share.mailbox, rights: [...share.rights].sort() }));
+          assertUnchanged(etag([...expectedShares.values()].sort((a, b) => `${a.owner} ${a.grantee} ${a.mailbox}`.localeCompare(`${b.owner} ${b.grantee} ${b.mailbox}`))), actualShares);
           return { result: 'ok', address: next, steps, recovery: [], warnings: [...warnings, ...folderWarnings()], detail: { steps }, notices: renameNotices };
         } catch (error) {
           if (!renamed && netCopy) {

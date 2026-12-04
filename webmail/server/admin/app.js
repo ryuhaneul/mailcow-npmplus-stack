@@ -79,6 +79,8 @@ import securityRoutes from './routes/security.js';
 import { createStatusService } from './services/status.js';
 import statusRoutes from './routes/status.js';
 import ftsRoutes from './routes/fts.js';
+import aclAuditRoutes from './routes/acl-audit.js';
+import { createAclAudit } from './acl-audit.js';
 import { createLogArchiveClient } from './log-archive-client.js';
 import { createLogsService } from './services/logs.js';
 import logsRoutes from './routes/logs.js';
@@ -154,6 +156,10 @@ export async function createAdminApp({ config = loadAdminConfig(), staticDir = f
   app.addHook('onReady', async () => { await ftsScheduler.start(); });
   app.addHook('preClose', async () => { ftsScheduler.stop(); });
   const aclFolders = createAclFolders({ doveadm, dockerapi, config });
+  const aclAudit = createAclAudit({ dir: config.auditDir ? join(config.auditDir, 'acl-audit') : '/data/acl-audit', aclFolders, mailcow: app.mailcow, enabled: aclFolders.enabled && Boolean(config.mailcowApiKey), logger: app.log });
+  app.addHook('onReady', async () => { aclAudit.start(); });
+  app.addHook('preClose', async () => { aclAudit.stop(); });
+  await app.register(aclAuditRoutes, { audit: aclAudit });
   const aclReader = createAclReader({ doveadm, dockerapi, config });
   const sharesDockerapi = { ...dockerapi, getAcl: aclReader.getAcl };
   const shares = createSharesService({ mailcow: app.mailcow, dockerapi: sharesDockerapi, aclFolders, config, audit, lock: adminLock, history });
@@ -179,7 +185,7 @@ export async function createAdminApp({ config = loadAdminConfig(), staticDir = f
   const authPolicy = createAuthPolicyListener({ config: config.authPolicy, store: protocolNetlimitStore, logger: app.log });
   app.addHook('onReady', async () => { await authPolicy.start(); });
   app.addHook('preClose', async () => { await authPolicy.stop(); });
-  const accounts = createAccountsService({ shares, retirement: retirementOptions, mailcow: app.mailcow, dockerapi: sharesDockerapi, aclFolders, audit, lock: adminLock, history, teams, otp: otpService, protocolNetlimit: protocolNetlimitStore });
+  const accounts = createAccountsService({ shares, retirement: retirementOptions, mailcow: app.mailcow, dockerapi: sharesDockerapi, aclFolders, aclAudit, audit, lock: adminLock, history, teams, otp: otpService, protocolNetlimit: protocolNetlimitStore });
   app.decorate('accounts', accounts);
   await app.register(accountsRoutes, { service: accounts });
   const quotaNotifications = createQuotaNotificationsService({

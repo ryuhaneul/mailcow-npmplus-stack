@@ -12,18 +12,18 @@ export function createDoveadm({ config }) {
   async function call(command, args) {
     if (!Object.hasOwn(timeouts, command)) throw new AppError(422, 'DOVEADM_COMMAND_NOT_ALLOWED', '허용되지 않은 doveadm 명령이에요.');
     if (!config.doveadmUrl || !config.doveadmKey) throw new AppError(404, 'CLEANUP_DISABLED', '메일 정리와 용량 재확인이 꺼져 있어요.');
-    if (!args || !isMailboxAddress(args.user) || Object.keys(args).some(key => !['user', ...(['search', 'expunge'].includes(command) ? ['query'] : command === 'aclGet' ? ['mailbox'] : [])].includes(key)) ||
+    if (!args || !isMailboxAddress(args.user) || Object.keys(args).some(key => !['user', ...(['search', 'expunge'].includes(command) ? ['query'] : command === 'aclGet' ? ['mailbox'] : command === 'dictIter' ? ['all'] : [])].includes(key)) ||
       (['search', 'expunge'].includes(command) && (!Array.isArray(args.query) || args.query.some(item => typeof item !== 'string'))) ||
       (command === 'aclGet' && (typeof args.mailbox !== 'string' || !args.mailbox.trim() || args.mailbox.length > 1000))) throw new AppError(422, 'INVALID_INPUT', '메일함과 검색 조건을 확인해 주세요.');
     if (command === 'dictIter') {
-      if (args.user.length > 254 || !addressPattern.test(args.user)) throw invalid();
-      const prefix = `shared/shared-boxes/user/${args.user}/`;
-      const rows = await request(command, { user: args.user, dictUri: 'file:/var/vmail/shared-mailboxes.db', prefix }, timeouts[command]);
+      if (args.user.length > 254 || !addressPattern.test(args.user) || Object.hasOwn(args, 'all') && args.all !== true) throw invalid();
+      const prefix = args.all ? 'shared/shared-boxes/user/' : `shared/shared-boxes/user/${args.user}/`;
+      const rows = await request(command, { user: args.user, dictUri: 'file:/var/vmail/shared-mailboxes.db', prefix, ...(args.all ? { recurse: true } : {}) }, timeouts[command]);
       return rows.map(row => {
         if (typeof row?.key !== 'string' || !row.key.startsWith(prefix)) throw rejected();
-        const owner = row.key.slice(prefix.length);
-        if (!isMailboxAddress(owner) || owner.length > 254 || !addressPattern.test(owner)) throw rejected();
-        return owner;
+        const parts = row.key.slice(prefix.length).split('/');
+        if (parts.length !== (args.all ? 2 : 1) || parts.some(value => !isMailboxAddress(value) || value.length > 254 || !addressPattern.test(value))) throw rejected();
+        return args.all ? parts : parts[0];
       });
     }
     return request(command, args, timeouts[command]);

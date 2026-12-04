@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
 import { mkdtemp, writeFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
+import { createAclAudit } from '../../server/admin/acl-audit.js';
+import { createApiKeyStore } from '../../server/admin/api-keys.js';
+import aclAuditRoutes from '../../server/admin/routes/acl-audit.js';
 import ftsRoutes from '../../server/admin/routes/fts.js';
 import { installErrors } from '../../server/errors.js';
 import { installAdminAuth } from '../../server/admin/routes/auth.js';
@@ -196,4 +200,59 @@ for (const remeasured of [false, true]) test(`FTS API manual recovery uses fresh
   assert.equal(body.folders[0].unindexed, remeasured ? 0 : null); assert.equal(body.folders[0].status, remeasured ? 'ok' : 'unmeasured');
   assert.equal(body.snapshot.totals.unmeasured, remeasured ? 0 : 1); assert.equal(body.snapshot.totals.unindexed, 0);
   assert.deepEqual(body.snapshot.top20, []);
+});
+
+test('ACL audit runs once per KST day, saves atomically, and guarded GET returns the saved state', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'acl-audit-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = join(dir, 'audit'), path = join(stateDir, 'state.json');
+  const owner = 'owner@example.test', grantee = 'grantee@example.test';
+  let clock = Date.parse('2026-12-03T19:29:00Z'), reads = 0;
+  const client = {
+    createApiContext: () => ({}),
+    async login({ username }) { return { username, state: 'ready' }; },
+    async logout() {},
+    async call(_context, _method, path) {
+      return path === '/api/v1/get/status/version' ? { version: 'synthetic' } : [{ username: owner, active: 1 }];
+    },
+  };
+  const folders = {
+    async readOwned() { reads++; return [{ user: owner, id: grantee, rights: ['read'], mailbox: 'INBOX' }]; },
+    async sharedPairs() { return [[grantee, owner]]; },
+  };
+  const options = { dir: stateDir, mailcow: client, aclFolders: folders, enabled: true, now: () => clock };
+  const audit = createAclAudit(options);
+  assert.equal(await audit.tick(), undefined); assert.equal(reads, 0);
+  clock += 60_000;
+  const result = await audit.tick();
+  assert.deepEqual(result, { checkedAt: new Date(clock).toISOString(), complete: true, aclPairs: 1, dictPairs: 1, missingFromDict: [], missingCount: 0, extraInDict: 0 });
+  await Promise.all([audit.tick(), audit.tick()]);
+  await createAclAudit(options).tick();
+  assert.equal(reads, 1);
+  assert.deepEqual(await audit.read(), result);
+  assert.deepEqual(await readdir(stateDir), ['state.json']);
+  assert.equal((await fs.stat(path)).mode & 0o777, 0o600);
+  clock += 86400000;
+  const failed = createAclAudit({ ...options, fs: { ...fs, rename: async () => { throw new Error('synthetic failure'); } } });
+  await failed.tick();
+  assert.deepEqual(await audit.read(), result);
+  assert.deepEqual(await readdir(stateDir), ['state.json']);
+  const app = Fastify({ logger: false });
+  t.after(() => app.close());
+  installErrors(app);
+  const keys = createApiKeyStore({ directory: join(dir, 'keys') });
+  const { token } = await keys.create({ name: 'synthetic audit', permission: 'read' }, 'synthetic-admin', { id: keys.allocateId() });
+  await installAdminAuth(app, { config: { ...config, mailcowApiKey: 'synthetic-key' }, client, apiKeys: keys });
+  await app.register(aclAuditRoutes, { audit });
+  const denied = await app.inject('/api/admin/acl-audit');
+  assert.equal(denied.statusCode, 403);
+  assert.equal(denied.headers['www-authenticate'], undefined);
+  const headers = { 'x-mailadmin-api-key': token };
+  const response = await app.inject({ url: '/api/admin/acl-audit', headers });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), result);
+  await writeFile(path, '{damaged');
+  assert.equal(await audit.read(), null);
+  const damaged = await app.inject({ url: '/api/admin/acl-audit', headers });
+  assert.equal(damaged.statusCode, 200);
+  assert.equal(damaged.json(), null);
 });

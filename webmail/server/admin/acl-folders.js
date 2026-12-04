@@ -29,6 +29,6 @@ export function createAclFolders({ doveadm, config, dockerapi }) {
     }
     return result;
   }
-  const sharedOwners = user => doveadm.call('dictIter', { user });
-  return { enabled, list, assertExist, readOwned, sharedOwners };
+  const sharedPairs = user => doveadm.call('dictIter', { user, all: true });
+  return { enabled, list, assertExist, readOwned, sharedPairs };
 }

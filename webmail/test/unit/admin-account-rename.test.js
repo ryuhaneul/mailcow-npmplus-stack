@@ -91,8 +91,9 @@ async function fixture(t, populated = true) {
   };
   const otp = createOtpAdminService({ store: otpStore, mailcow, audit, lock });
   const netlimit = createFakeProtocolNetlimitStore();
-  const service = createAccountsService({ protocolNetlimit: netlimit, mailcow, dockerapi, audit, lock, history, teams, aclFolders, otp });
-  return { netlimit, otpRows, otpStore, dir, boxes, filters, aliases, jobs, passwords, calls, acl, options, mailcow, dockerapi, aclFolders, service, audit, history };
+  const aclAudit = { read: async () => null };
+  const service = createAccountsService({ protocolNetlimit: netlimit, mailcow, dockerapi, audit, lock, history, teams, aclFolders, aclAudit, otp });
+  return { netlimit, otpRows, otpStore, dir, boxes, filters, aliases, jobs, passwords, calls, acl, options, mailcow, dockerapi, aclFolders, aclAudit, service, audit, history };
 }
 const rename = (f, data) => f.service.rename({ ...context, addr: old, data: { newLocal: 'new', keepOldAsAlias: true, ...data } });
 const preview = f => rename(f, { action: 'preview' });
@@ -365,4 +366,18 @@ test('netlimit rename: failed rename removes the pre-copy and preserves original
 test('netlimit rename: stale flag preview refuses the rename', async t => {
   const f = await fixture(t, false), initial = await preview(f); f.netlimit.rows.set(old, { enabled: true, version: 'a'.repeat(32) });
   await assert.rejects(run(f, initial.etag), { statusCode: 409 }); assert.equal(writes(f).length, 0);
+});
+
+for (const matching of [false, true]) test(`rename detects late old-address grant with audit matching=${matching}`, async t => {
+  const f = await fixture(t, false);
+  f.aclAudit.read = async () => ({ checkedAt: new Date().toISOString(), complete: true, aclPairs: 1, dictPairs: 1,
+    missingFromDict: matching ? [] : [[old, other]], missingCount: matching ? 0 : 1, extraInDict: 0 });
+  f.aclFolders.sharedPairs = async () => [[team, other], ...(matching && f.acl.has(other) ? [[old, other]] : [])];
+  const initial = await preview(f);
+  f.options.onCall = ({ path }) => {
+    if (path === '/api/v1/add/alias') f.acl.set(other, [{ user: other, id: old, mailbox: 'Sent', rights: ['lookup', 'read'] }]);
+  };
+  const result = await run(f, initial.etag);
+  assert.equal(result.result, 'partial');
+  assert.equal(result.steps.at(-1).code, 'WRITE_VERIFY_FAILED');
 });

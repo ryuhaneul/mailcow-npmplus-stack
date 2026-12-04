@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createAclAudit } from '../../server/admin/acl-audit.js';
 import { createAclFolders } from '../../server/admin/acl-folders.js';
 import { createAccountsService } from '../../server/admin/services/accounts.js';
 import { createSendersService } from '../../server/admin/services/senders.js';
@@ -91,8 +92,9 @@ async function fixture(t, populated = true) {
   };
   const otp = createOtpAdminService({ store: otpStore, mailcow, audit, lock });
   const netlimit = createFakeProtocolNetlimitStore();
-  const service = createAccountsService({ protocolNetlimit: netlimit, mailcow, dockerapi, audit, lock, history, teams, aclFolders, otp });
-  return { netlimit, otpRows, otpStore, dir, boxes, filters, aliases, jobs, acl, calls, aclCalls, options, mailcow, dockerapi, aclFolders, audit, lock, history, service };
+  const aclAudit = { read: async () => null };
+  const service = createAccountsService({ protocolNetlimit: netlimit, mailcow, dockerapi, audit, lock, history, teams, aclFolders, aclAudit, otp });
+  return { netlimit, otpRows, otpStore, dir, boxes, filters, aliases, jobs, acl, calls, aclCalls, options, mailcow, dockerapi, aclFolders, aclAudit, audit, lock, history, service };
 }
 const writes = f => f.calls.filter(row => row.method === 'POST');
 const preview = f => f.service.deletePreview({}, user);
@@ -651,16 +653,18 @@ for (const { options, digest, aclReads, counts } of snapshotCases) test(`snapsho
   assert.equal(writes(f).length, 0);
 });
 
+const goodAudit = () => ({ checkedAt: new Date().toISOString(), complete: true, aclPairs: 1, dictPairs: 1, missingFromDict: [], missingCount: 0, extraInDict: 0 });
 test('dictionary: preview reads only the target and existing granting owners; unrelated creation does not conflict', async t => {
   const f = await fixture(t, false), calls = [];
   f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
   const doveadm = { async call(command, args) {
-    if (command === 'dictIter') return [...(f.acl.get(team)?.length ? [team] : []), 'missing@example.com'];
+    if (command === 'dictIter') return [...(f.acl.get(team)?.length ? [[user, team]] : []), [other, 'missing@example.com']];
     if (command === 'mailboxList') return [{ mailbox: 'INBOX' }];
     assert.equal(command, 'aclGet'); calls.push(args.user);
     return (f.acl.get(args.user) ?? []).map(row => ({ id: `user=${row.id}`, global: '', rights: row.rights.join(' ') }));
   } };
   Object.assign(f.aclFolders, createAclFolders({ doveadm, config: { doveadmUrl: 'http://dovecot:12346', doveadmKey: 'synthetic' }, dockerapi: f.dockerapi }));
+  f.aclAudit.read = async () => goodAudit();
   const initial = await preview(f);
   assert.deepEqual(calls.sort(), [team, user].sort());
   assert.equal(initial.refs.shares.length, 1);
@@ -672,16 +676,74 @@ test('dictionary: preview reads only the target and existing granting owners; un
 
 test('dictionary: failed lookup falls back to ACL reads for every mailbox', async t => {
   const f = await fixture(t, false);
-  f.aclFolders.sharedOwners = async () => { throw new AppError(503, 'DOVEADM_UNAVAILABLE', secret); };
+  f.aclAudit.read = async () => goodAudit();
+  f.aclFolders.sharedPairs = async () => { throw new AppError(503, 'DOVEADM_UNAVAILABLE', secret); };
   await preview(f);
   assert.deepEqual(f.aclCalls.sort(), [user, team, other].sort());
 });
 
 test('dictionary: a new grant between preview and delete causes CHANGED_ELSEWHERE', async t => {
   const f = await fixture(t, false);
-  f.aclFolders.sharedOwners = async addr => [...f.acl].filter(([, rows]) => rows.some(row => row.id === addr)).map(([owner]) => owner);
+  f.aclAudit.read = async () => goodAudit();
+  f.aclFolders.sharedPairs = async () => [[other, team], ...[...f.acl].flatMap(([owner, rows]) => rows.map(row => [row.id, owner]))];
   const initial = await preview(f);
   f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
   await assert.rejects(remove(f, confirmed(initial.etag)), { statusCode: 409, code: 'CHANGED_ELSEWHERE' });
   assert.equal(writes(f).length, 0);
+});
+
+test('dictionary audit missing lookup-free ACL forces full scan, matching audit permits narrowing', async t => {
+  const f = await fixture(t, false);
+  f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
+  f.acl.set(other, [{ user: other, id: user, mailbox: 'Sent', rights: ['read'] }]);
+  f.aclFolders.sharedPairs = async () => [[user, team]];
+  let clock = Date.parse('2026-12-03T20:00:00Z');
+  const audit = createAclAudit({ dir: join(f.dir, 'acl-audit'), aclFolders: f.aclFolders, mailcow: { ...f.mailcow, createApiContext: () => ({}) },
+    enabled: true, now: () => clock });
+  f.aclAudit.read = audit.read;
+  const result = await audit.tick();
+  assert.equal(result.complete, true);
+  assert.equal(result.missingCount, 1);
+  assert.deepEqual(result.missingFromDict, [[user, other]]);
+  // Make timestamp current so the missing pair alone disqualifies the audit.
+  f.aclAudit.read = async () => ({ ...result, checkedAt: new Date().toISOString() });
+  f.aclCalls.length = 0;
+  assert.equal((await preview(f)).refs.shares.length, 2);
+  assert.deepEqual(f.aclCalls.sort(), [user, team, other].sort());
+  f.acl.delete(other);
+  clock += 86400000;
+  const matched = await audit.tick();
+  assert.equal(matched.complete, true);
+  assert.equal(matched.missingCount, 0);
+  f.aclAudit.read = async () => ({ ...matched, checkedAt: new Date().toISOString() });
+  f.aclCalls.length = 0;
+  await preview(f);
+  assert.deepEqual(f.aclCalls.sort(), [user, team].sort());
+});
+
+for (const [name, state, pairs] of [
+  ['expired', { checkedAt: new Date(Date.now() - 37 * 3600000).toISOString() }, [[user, team]]],
+  ['incomplete', { complete: false }, [[user, team]]],
+  ['empty dictionary', {}, []],
+]) test(`dictionary audit ${name} forces full scan`, async t => {
+  const f = await fixture(t, false);
+  f.aclAudit.read = async () => ({ ...goodAudit(), ...state });
+  f.aclFolders.sharedPairs = async () => pairs;
+  await preview(f);
+  assert.deepEqual(f.aclCalls.sort(), [user, team, other].sort());
+});
+
+test('dictionary failure after ACL cleanup falls back without partial completion', async t => {
+  const f = await fixture(t, false);
+  f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
+  f.aclAudit.read = async () => goodAudit();
+  f.aclFolders.sharedPairs = async () => {
+    if (!f.acl.get(team)?.length) throw new AppError(503, 'DOVEADM_UNAVAILABLE', secret);
+    return [[user, team]];
+  };
+  const initial = await preview(f);
+  assert.deepEqual(f.aclCalls.sort(), [user, team].sort());
+  const result = await remove(f, confirmed(initial.etag));
+  assert.equal(result.result, 'ok');
+  assert.ok(f.aclCalls.includes(other));
 });

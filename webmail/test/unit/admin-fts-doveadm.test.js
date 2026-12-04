@@ -180,3 +180,16 @@ test('dictIter constructs a fixed dictionary prefix and rejects unsafe arguments
   f.state.value = [];
   assert.deepEqual(await f.client.call('dictIter', { user }), []);
 });
+
+test('dictIter whole dictionary uses fixed recursive prefix and validates both addresses', async t => {
+  const f = await fixture(t);
+  const prefix = 'shared/shared-boxes/user/';
+  f.state.value = [{ key: prefix + user + '/team@example.test', value: '1' }];
+  assert.deepEqual(await f.client.call('dictIter', { user, all: true }), [[user, 'team@example.test']]);
+  assert.deepEqual(f.requests, [{ command: 'dictIter', args: { user, dictUri: 'file:/var/vmail/shared-mailboxes.db', prefix, recurse: true } }]);
+  for (const args of [{ user, all: false }, { user, all: true, prefix: 'shared/' }, { user, all: true, recurse: false }]) await assert.rejects(f.client.call('dictIter', args), { code: 'INVALID_INPUT' });
+  for (const bad of ['bad/team@example.test', user + '/bad', user + '/team@example.test/extra']) {
+    f.state.value = [{ key: prefix + bad }];
+    await assert.rejects(f.client.call('dictIter', { user, all: true }), { code: 'DOVEADM_REJECTED' });
+  }
+});

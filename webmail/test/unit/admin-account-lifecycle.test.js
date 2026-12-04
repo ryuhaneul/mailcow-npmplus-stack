@@ -747,3 +747,27 @@ test('dictionary failure after ACL cleanup falls back without partial completion
   assert.equal(result.result, 'ok');
   assert.ok(f.aclCalls.includes(other));
 });
+
+for (const active of [0, '0']) test(`dictionary audit skips inactive owners and preserves full-scan warnings: ${active}`, async t => {
+  const f = await fixture(t, false);
+  f.boxes.find(box => box.username === other).active = active;
+  const secondInactive = 'inactive@example.com';
+  f.boxes.push(makeBox(secondInactive));
+  f.boxes.at(-1).active = 0;
+  f.acl.set(team, [{ user: team, id: user, mailbox: 'INBOX', rights: ['lookup', 'read'] }]);
+  f.aclFolders.sharedPairs = async () => [[user, team]];
+  const audit = createAclAudit({ dir: join(f.dir, 'acl-audit'), aclFolders: f.aclFolders,
+    mailcow: { ...f.mailcow, createApiContext: () => ({}) }, enabled: true, now: () => Date.parse('2026-12-03T20:00:00Z') });
+  const result = await audit.tick();
+  assert.equal(result.complete, true);
+  assert.equal(result.missingCount, 0);
+  assert.deepEqual(f.aclCalls.sort(), [user, team].sort());
+  const full = await preview(f);
+  f.aclAudit.read = async () => ({ ...result, checkedAt: new Date().toISOString() });
+  f.aclCalls.length = 0;
+  const narrowed = await preview(f);
+  assert.deepEqual(f.aclCalls.sort(), [user, team].sort());
+  const warning = value => value.warnings.find(row => row.code === 'SHARES_INACTIVE_SKIPPED');
+  assert.deepEqual(warning(narrowed), warning(full));
+  assert.deepEqual(warning(narrowed).addresses, [secondInactive, other].sort());
+});

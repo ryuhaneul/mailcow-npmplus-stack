@@ -5,7 +5,7 @@ import { mkdtemp, writeFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
-import { createAclAudit } from '../../server/admin/acl-audit.js';
+import { createAclAudit, usableAclAudit } from '../../server/admin/acl-audit.js';
 import { createApiKeyStore } from '../../server/admin/api-keys.js';
 import aclAuditRoutes from '../../server/admin/routes/acl-audit.js';
 import ftsRoutes from '../../server/admin/routes/fts.js';
@@ -232,9 +232,17 @@ test('ACL audit runs once per KST day, saves atomically, and guarded GET returns
   assert.deepEqual(await readdir(stateDir), ['state.json']);
   assert.equal((await fs.stat(path)).mode & 0o777, 0o600);
   clock += 86400000;
-  const failed = createAclAudit({ ...options, fs: { ...fs, rename: async () => { throw new Error('synthetic failure'); } } });
-  await failed.tick();
-  assert.deepEqual(await audit.read(), result);
+  const warnings = [];
+  const failed = createAclAudit({ ...options, logger: { warn: warning => warnings.push(warning) },
+    aclFolders: { ...folders, sharedPairs: async () => [] },
+    fs: { ...fs, rename: async () => { throw new Error('synthetic failure'); } } });
+  assert.equal(usableAclAudit(await failed.read(), clock), true);
+  const mismatch = await failed.tick();
+  assert.equal(mismatch.missingCount, 1);
+  assert.deepEqual(await failed.read(), mismatch);
+  assert.equal(usableAclAudit(await failed.read(), clock), false);
+  assert.deepEqual(warnings, [{ code: 'ACL_AUDIT_SAVE_FAILED' }]);
+  assert.deepEqual(await createAclAudit(options).read(), result);
   assert.deepEqual(await readdir(stateDir), ['state.json']);
   const app = Fastify({ logger: false });
   t.after(() => app.close());
@@ -242,7 +250,8 @@ test('ACL audit runs once per KST day, saves atomically, and guarded GET returns
   const keys = createApiKeyStore({ directory: join(dir, 'keys') });
   const { token } = await keys.create({ name: 'synthetic audit', permission: 'read' }, 'synthetic-admin', { id: keys.allocateId() });
   await installAdminAuth(app, { config: { ...config, mailcowApiKey: 'synthetic-key' }, client, apiKeys: keys });
-  await app.register(aclAuditRoutes, { audit });
+  const diskReader = createAclAudit(options);
+  await app.register(aclAuditRoutes, { audit: diskReader });
   const denied = await app.inject('/api/admin/acl-audit');
   assert.equal(denied.statusCode, 403);
   assert.equal(denied.headers['www-authenticate'], undefined);
@@ -251,7 +260,8 @@ test('ACL audit runs once per KST day, saves atomically, and guarded GET returns
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.json(), result);
   await writeFile(path, '{damaged');
-  assert.equal(await audit.read(), null);
+  assert.deepEqual(await audit.read(), result);
+  assert.equal(await diskReader.read(), null);
   const damaged = await app.inject({ url: '/api/admin/acl-audit', headers });
   assert.equal(damaged.statusCode, 200);
   assert.equal(damaged.json(), null);

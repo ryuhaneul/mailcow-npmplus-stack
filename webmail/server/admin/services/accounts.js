@@ -223,7 +223,9 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
     }
     const owners = includeShares ? [...new Set([...candidates, addr])] : [];
     for (const owner of verifyOwners) if (activeByOwner.has(owner)) ownerSnapshot?.set(owner, Number(activeByOwner.get(owner)));
-    const skipped = [];
+    const skipped = includeShares && allShares
+      ? [...activeByOwner].filter(([, active]) => active === 0 || active === '0').map(([owner]) => owner)
+      : [];
     let ownAcl;
     let cursor = 0, sharesPartial = false;
     await Promise.all(Array.from({ length: Math.min(4, owners.length) }, async () => {
@@ -232,7 +234,7 @@ export function createAccountsService({ mailcow, dockerapi, audit, lock, history
         const active = activeByOwner.get(owner);
         if (![0, 1, 2, '0', '1', '2'].includes(active)) { sharesPartial = true; continue; }
         ownerSnapshot?.set(owner, Number(active));
-        if (active === 0 || active === '0' || skipOwnShares && owner === addr) { skipped.push(owner); continue; }
+        if (active === 0 || active === '0' || skipOwnShares && owner === addr) { if (!skipped.includes(owner)) skipped.push(owner); continue; }
         try {
           const ownerAcl = await aclFolders.readOwned(owner);
           aclSnapshot?.set(owner, ownerAcl);

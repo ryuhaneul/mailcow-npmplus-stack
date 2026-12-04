@@ -22,13 +22,14 @@ export function usableAclAudit(state, now = Date.now()) {
 export function createAclAudit({ dir = '/data/acl-audit', aclFolders, mailcow, enabled, logger, now = Date.now, fs = nativeFs,
   setInterval: schedule = globalThis.setInterval, clearInterval: cancel = globalThis.clearInterval }) {
   const path = join(dir, 'state.json');
-  let running = false, stopped = false, timer = null, lastDay = null;
+  let running = false, stopped = false, timer = null, lastDay = null, latest = null;
   async function read() {
+    if (latest) return latest;
     try {
-      if ((await fs.stat(path)).size > 64 * 1024) return null;
+      if ((await fs.stat(path)).size > 64 * 1024) return latest;
       const state = JSON.parse(await fs.readFile(path, 'utf8'));
-      return valid(state) ? state : null;
-    } catch { return null; }
+      return latest ?? (valid(state) ? state : null);
+    } catch { return latest; }
   }
   async function write(state) {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -49,7 +50,8 @@ export function createAclAudit({ dir = '/data/acl-audit', aclFolders, mailcow, e
       if (!Array.isArray(boxes)) throw new Error();
       for (const box of boxes) {
         const owner = normalize(box.username);
-        if (!address(owner) || ![1, 2, '1', '2'].includes(box.active)) { complete = false; continue; }
+        if (!address(owner) || ![0, 1, 2, '0', '1', '2'].includes(box.active)) { complete = false; continue; }
+        if (box.active === 0 || box.active === '0') continue;
         owners.push(owner);
       }
     } catch { complete = false; }
@@ -77,7 +79,9 @@ export function createAclAudit({ dir = '/data/acl-audit', aclFolders, mailcow, e
     const missing = [...acl].filter(pair => !dict.has(pair)).sort();
     const state = { checkedAt: new Date(now()).toISOString(), complete, aclPairs: acl.size, dictPairs: dict.size,
       missingFromDict: missing.slice(0, 50).map(JSON.parse), missingCount: missing.length, extraInDict: [...dict].filter(pair => !acl.has(pair)).length };
-    await write(state);
+    latest = state;
+    try { await write(state); }
+    catch { logger?.warn({ code: 'ACL_AUDIT_SAVE_FAILED' }, '공유 사전 감사 결과를 저장하지 못했어요.'); }
     return state;
   }
   async function tick() {

@@ -1,4 +1,4 @@
-export const messageSandbox = 'allow-same-origin allow-popups allow-popups-to-escape-sandbox';
+export const messageSandbox = 'allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads';
 export function partUrl(ref, partId, inline = false) {
   return `/api/messages/${encodeURIComponent(ref)}/parts/${encodeURIComponent(partId)}?inline=${inline ? 1 : 0}`;
 }

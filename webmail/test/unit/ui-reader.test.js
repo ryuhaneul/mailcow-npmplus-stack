@@ -13,7 +13,7 @@ test('plain text is escaped inside the sandbox document while server HTML stays 
   const text=messageDocument({text:'<script>alert("x")</script> &'},style);
   assert.ok(text.includes('&lt;script&gt;'));assert.ok(!text.includes('<script>'));assert.ok(text.includes('color-scheme:dark'));
   assert.ok(messageDocument({html:'<p>정화된 본문</p>'},style).includes('<p>정화된 본문</p>'));
-  assert.equal(messageSandbox,'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+  assert.equal(messageSandbox,'allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-downloads');
   assert.ok(!messageSandbox.includes('allow-scripts'));
 });
 test('always-show keeps the complete prefs document, deduplicates case-insensitively and does not mutate it',()=>{
